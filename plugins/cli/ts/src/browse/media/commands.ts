@@ -18,6 +18,7 @@ import { type Json, record } from "../state/records.ts";
 import { captureOf } from "../capture/store.ts";
 import { take } from "../snapshot/take.ts";
 import { frameOffset } from "../state/offsets.ts";
+import { localRootOffset } from "../state/frames.ts";
 import { type AnnotationRow, drawAnnotations, thresholdOf } from "./draw.ts";
 import { refNumber } from "../state/refs.ts";
 import { defaultPath } from "./paths.ts";
@@ -98,6 +99,7 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
     region = [-scrollX, -scrollY, (num(content["width"]) || width) - scrollX, (num(content["height"]) || height) - scrollY];
   }
   if (within !== null) region = [within.x, within.y, within.x + within.width, within.y + within.height];
+  const offsets = new Map<string, [number, number]>();
   for (const ref of ctx.state.snapshotRefs()) {
     let quads: unknown[] = [];
     try {
@@ -107,12 +109,18 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
       if (!quiet(error)) throw error;
     }
     if (quads.length === 0) continue;
+    let offset = offsets.get(ref.frame);
+    if (offset === undefined) {
+      offset = await localRootOffset(page, ref.frame);
+      offsets.set(ref.frame, offset);
+    }
+    const [ox, oy] = offset;
     const quad = (quads[0] as number[]).map(Number);
     const xs = quad.filter((_, index) => index % 2 === 0);
     const ys = quad.filter((_, index) => index % 2 === 1);
     const box = {
-      x: roundHalfEven(Math.min(...xs)),
-      y: roundHalfEven(Math.min(...ys)),
+      x: roundHalfEven(Math.min(...xs) + ox),
+      y: roundHalfEven(Math.min(...ys) + oy),
       width: roundHalfEven(Math.max(...xs) - Math.min(...xs)),
       height: roundHalfEven(Math.max(...ys) - Math.min(...ys)),
     };
