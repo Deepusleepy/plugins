@@ -536,7 +536,7 @@ async function cmdUpload(ctx: Ctx, argv: string[]): Promise<Result> {
   const [page, element] = await resolve(ctx, args[0] as string);
   const run = async () => {
     try {
-      await page.send("DOM.setFileInputFiles", { files, backendNodeId: element.backendId });
+      await page.send("DOM.setFileInputFiles", { files, backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
     } catch (error) {
       if (error instanceof Gated) throw error.during("upload");
       throw error;
