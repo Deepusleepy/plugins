@@ -245,10 +245,10 @@ function blockedReason(error: string, origin: string, overall: number): string {
   return error;
 }
 
-export function contentOf(body: string, type: string, wasHtml = false, keepChrome = false): { content: string; title: string } {
+export function contentOf(body: string, type: string, wasHtml = false, keepChrome = false, baseUrl = ""): { content: string; title: string } {
   const lower = type.toLowerCase();
   if (wasHtml || lower.includes("html") || (lower === "" && /^\s*<(?:!doctype|html|head|body)/iu.test(body))) {
-    const { content, title } = extractHtml(body, true, keepChrome);
+    const { content, title } = extractHtml(body, true, keepChrome, baseUrl);
     const lines = content.split("\n");
     return { content: title && lines[0] === title ? lines.slice(1).join("\n").trim() : content, title };
   }
@@ -272,7 +272,7 @@ export function fetchedOf(raw: Record<string, unknown>, origin: string, perUrl: 
   if (raw["binary"]) {
     return { url, finalUrl, status, ok: false, contentType: type, title: "", content: "", chars: 0, truncated: false, error: `${type || "the body"} isn't text; \`ardia browse read --http ${url} --out <file>\` saves it` };
   }
-  const extracted = contentOf(neutralize(stripLoneSurrogates(String(raw["body"] ?? ""))), type, Boolean(raw["wasHtml"]), raw["selectorMatched"] !== undefined && raw["selectorMatched"] !== null);
+  const extracted = contentOf(neutralize(stripLoneSurrogates(String(raw["body"] ?? ""))), type, Boolean(raw["wasHtml"]), raw["selectorMatched"] !== undefined && raw["selectorMatched"] !== null, finalUrl);
   const content = extracted.content;
   const rawTitle = typeof raw["parsedTitle"] === "string" && raw["parsedTitle"] ? neutralize(stripLoneSurrogates(raw["parsedTitle"])) : extracted.title;
   const budget = perUrl > 0 ? Math.min(perUrl, MAX_CHARS) : MAX_CHARS;
