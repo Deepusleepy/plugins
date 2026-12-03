@@ -3,14 +3,17 @@ import net from "node:net";
 import path from "node:path";
 import { peerUid } from "../../libc.ts";
 import { LINUX, uid } from "../../paths.ts";
-import { Cancelled, currentSignal } from "../cdp/cancel.ts";
+import { Cancelled, currentSignal, sleep } from "../cdp/cancel.ts";
 import { BrowseError } from "../daemon-errors.ts";
 import { announcePath, type Caller, PROTOCOL, SOCKET_FILE, wire } from "../daemon/announce.ts";
 import type { Endpoint } from "../endpoint.ts";
 import { record } from "./records.ts";
+import { monotonic } from "./wait.ts";
 
 export const APP_TAB = /^tab-[A-Za-z0-9_-]{1,80}$/u;
 export const WINDOWS_TIMEOUT = 3.0;
+export const APP_TAB_WAIT = 1.5;
+export const APP_TAB_POLL = 0.15;
 const SUN_PATH_MAX = LINUX ? 107 : 104;
 const MAX_LINE = 4 * 1024 * 1024;
 
@@ -21,6 +24,7 @@ export type AppTabState = {
   readonly targetInfos: ReadonlyMap<string, Record<string, unknown>>;
   readonly appTabs: Map<string, string>;
   readonly appGenerations: Map<string, unknown>;
+  refreshTargets?(): Promise<unknown>;
   noteAppTabs?(paired: ReadonlyMap<string, string>, present?: ReadonlySet<string> | null): void;
 };
 
@@ -237,35 +241,157 @@ export async function appTabMap(state: AppTabState, timeout = WINDOWS_TIMEOUT * 
   return apps;
 }
 
-export async function appTabTarget(state: AppTabState, appTab: string): Promise<Found> {
-  const windows = await appWindows(state);
-  if (windows === null) {
-    return { error: `Couldn't read Ardia's tab list to look up ${appTab}; use the [tN] ids \`ardia browse tab list\` prints`, code: "tab_not_found" };
+function isErrorPageUrl(url: unknown): boolean {
+  return typeof url === "string" && /^chrome-error:\/\//iu.test(url);
+}
+
+function isWebTargetUrl(url: string): boolean {
+  return url === "" || url === "about:blank" || /^(?:https?|file|data):/iu.test(url);
+}
+
+function findWorkspaceTab(nodes: unknown, appTab: string): Record<string, unknown> | null {
+  if (!Array.isArray(nodes)) return null;
+  for (const item of nodes) {
+    const entry = record(item);
+    if (entry["type"] === "tab" && entry["id"] === appTab) return entry;
+    if (Array.isArray(entry["items"])) {
+      const nested = findWorkspaceTab(entry["items"], appTab);
+      if (nested !== null) return nested;
+    }
   }
-  const rows = appTabRows(windows);
-  const tab = rows.find((row) => row.id === appTab);
-  if (tab === undefined) return { error: `Ardia has no tab ${appTab} (\`ardia windows\` lists them; private windows are left out)`, code: "tab_not_found" };
-  if (!reportsTargets(rows)) {
-    return {
-      error: `This Ardia doesn't say which page belongs to ${appTab} (an update adds it); use the [tN] ids \`ardia browse tab list\` prints`,
-      code: "tab_not_found",
-    };
+  return null;
+}
+
+async function appTabAsleep(state: AppTabState, appTab: string, row: AppRow): Promise<boolean | null> {
+  if (typeof row["asleep"] === "boolean") return row["asleep"];
+  const file = controlSocket(state);
+  if (file === null) return null;
+  let workspace: unknown;
+  try {
+    workspace = await controlCall(file, state.caller, "workspace", null, WINDOWS_TIMEOUT);
+  } catch (error) {
+    if (error instanceof ControlRefused) return null;
+    throw error;
   }
-  const target = tab["targetId"];
-  if (typeof target !== "string") {
+  const windows = record(workspace)["windows"];
+  if (!Array.isArray(windows)) return null;
+  for (const win of windows) {
+    const spaces = record(win)["spaces"];
+    if (!Array.isArray(spaces)) continue;
+    for (const space of spaces) {
+      const section = record(space);
+      for (const key of ["topApps", "pinned", "tabs"]) {
+        const found = findWorkspaceTab(section[key], appTab);
+        if (found !== null) return typeof found["asleep"] === "boolean" ? found["asleep"] : null;
+      }
+    }
+  }
+  return null;
+}
+
+export async function openProfileTab(state: AppTabState, profile: string): Promise<string> {
+  let reply: unknown;
+  try {
+    reply = await appCall(state, "apply", { ops: [{ op: "open", urls: ["about:blank"], profile, activate: false }] }, WINDOWS_TIMEOUT * 2);
+  } catch (error) {
+    if (error instanceof ControlRefused) {
+      if (error.code === "unreachable" || error.code === "not_connected") {
+        throw new BrowseError("--profile needs a running Ardia with control enabled (not available over plain --port/--ws)", null, "policy_refused");
+      }
+      if (error.code === "unknown_method") {
+        throw new BrowseError("This Ardia doesn't support opening tabs by profile yet; update Ardia", null, "ardia_too_old");
+      }
+      throw new BrowseError(error.message, null, error.code === "refused" ? "policy_refused" : "not_found");
+    }
+    throw error;
+  }
+  const results = record(reply)["results"];
+  const first = Array.isArray(results) ? record(results[0]) : {};
+  const tabs = first["tabs"];
+  const appTabId = Array.isArray(tabs) && typeof tabs[0] === "string" && tabs[0] ? tabs[0] : null;
+  if (appTabId === null) throw new BrowseError(`Ardia didn't return a tab id when opening in profile ${profile}`, null, "failed");
+  await appCall(state, "apply", { ops: [{ op: "tab.wake", tabs: [appTabId] }] }, WINDOWS_TIMEOUT).catch(() => null);
+  return appTabId;
+}
+
+export async function closeAppTab(state: AppTabState, appTabId: string): Promise<void> {
+  await appCall(state, "apply", { ops: [{ op: "tab.close", tabs: [appTabId] }] }, WINDOWS_TIMEOUT).catch(() => null);
+}
+
+export async function appTabTarget(state: AppTabState, appTab: string, options: { waitSeconds?: number; pollSeconds?: number } = {}): Promise<Found> {
+  const waitSeconds = options.waitSeconds ?? APP_TAB_WAIT;
+  const pollSeconds = options.pollSeconds ?? APP_TAB_POLL;
+  const deadline = monotonic() + Math.max(0, waitSeconds);
+  for (;;) {
+    const windows = await appWindows(state);
+    if (windows === null) {
+      return { error: `Couldn't read Ardia's tab list to look up ${appTab}; use the [tN] ids \`ardia browse tab list\` prints`, code: "tab_not_found" };
+    }
+    const rows = appTabRows(windows);
+    const tab = rows.find((row) => row.id === appTab);
+    if (tab === undefined) return { error: `Ardia has no tab ${appTab} (\`ardia windows\` lists them; private windows are left out)`, code: "tab_not_found" };
+    if (!reportsTargets(rows)) {
+      return {
+        error: `This Ardia doesn't say which page belongs to ${appTab} (an update adds it); use the [tN] ids \`ardia browse tab list\` prints`,
+        code: "tab_not_found",
+      };
+    }
+    const url = typeof tab["url"] === "string" ? tab["url"] : "";
+    if (isErrorPageUrl(url)) {
+      return {
+        error: `${appTab} failed to load (${url}), so there's no web page to drive; check the URL or reload it`,
+        code: "navigation_failed",
+      };
+    }
+    const target = tab["targetId"];
+    if (typeof target === "string" && target) {
+      if (!state.targetInfos.has(target) && state.refreshTargets) await state.refreshTargets();
+      if (state.targetInfos.has(target)) {
+        state.appTabs.set(target, appTab);
+        state.appGenerations.set(target, tab["pageGeneration"] ?? null);
+        state.noteAppTabs?.(new Map([[target, appTab]]));
+        return { target, url: tab["url"] ?? null, title: tab["title"] ?? null, generation: tab["pageGeneration"] ?? null };
+      }
+      const remaining = deadline - monotonic();
+      if (remaining > 0 && isWebTargetUrl(url)) {
+        await sleep(Math.min(pollSeconds, remaining));
+        if (state.refreshTargets) await state.refreshTargets();
+        continue;
+      }
+      return { error: `${appTab}'s page isn't one the ardia command can drive (an Ardia page, or not a web page)`, code: "tab_not_found" };
+    }
+    const asleep = await appTabAsleep(state, appTab, tab);
+    if (asleep === true) {
+      return {
+        error:
+          `${appTab} is open in Ardia but its page is asleep (Ardia keeps background tabs asleep until they're shown), ` +
+          `so there's nothing to drive yet; wake it with \`ardia tabs wake ${appTab}\`, click it in Ardia, or \`ardia browse open <url>\` for a copy`,
+        code: "tab_asleep",
+        asleep: true,
+      };
+    }
+    const remaining = deadline - monotonic();
+    if (remaining > 0) {
+      await sleep(Math.min(pollSeconds, remaining));
+      if (state.refreshTargets) await state.refreshTargets();
+      continue;
+    }
+    if (asleep === false || tab["active"] === true) {
+      return {
+        error:
+          `${appTab} is open in Ardia${url ? ` (${url})` : ""} but its page is still loading or hasn't attached a DevTools target yet; ` +
+          "try again in a moment, or check if the page failed to load",
+        code: "timeout",
+      };
+    }
     return {
       error:
         `${appTab} is open in Ardia but its page isn't loaded (Ardia keeps background tabs asleep until they're shown), ` +
-        "so there's nothing to drive yet; click it in Ardia, or `ardia browse open <url>` for a copy",
+        `so there's nothing to drive yet; wake it with \`ardia tabs wake ${appTab}\`, click it in Ardia, or \`ardia browse open <url>\` for a copy`,
       code: "tab_asleep",
       asleep: true,
     };
   }
-  if (!state.targetInfos.has(target)) return { error: `${appTab}'s page isn't one the ardia command can drive (an Ardia page, or not a web page)`, code: "tab_not_found" };
-  state.appTabs.set(target, appTab);
-  state.appGenerations.set(target, tab["pageGeneration"] ?? null);
-  state.noteAppTabs?.(new Map([[target, appTab]]));
-  return { target, url: tab["url"] ?? null, title: tab["title"] ?? null, generation: tab["pageGeneration"] ?? null };
 }
 
 export function appTabError(found: Found, appTab: string): BrowseError {

@@ -43,7 +43,7 @@ const LAUNCH_HINTS: Readonly<Record<string, string>> = {
   "--headers": "run `ardia browse set headers <json>` instead",
 };
 const COMMAND_OWNS: Readonly<Record<string, readonly string[]>> = { diff: ["--full"], screenshot: ["--annotate", "--full"], stream: ["--port"] };
-const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"] };
+const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"], "fill-otp": ["--profile"], open: ["--profile"], tab: ["--profile"] };
 const LINE_OPTIONS: Readonly<Record<string, string>> = {
   full: "full", max_output: "max_output", no_changes: "no_changes", no_text: "no_text", humanize: "humanize", show: "show", annotate: "annotate", capture_console: "capture_console",
 };

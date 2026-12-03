@@ -9,7 +9,7 @@ const SESSION_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const COMMAND_PATTERN = new RegExp(COMMAND_NAME);
 const PY_INT_MAX_STR_DIGITS = 4300;
 
-const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"], "fill-otp": ["--profile"] };
+const COMMAND_LAUNCH_NAMES: Readonly<Record<string, readonly string[]>> = { wait: ["--state"], "fill-otp": ["--profile"], open: ["--profile"], tab: ["--profile"] };
 
 export class Usage extends Error {
   constructor(
@@ -96,6 +96,10 @@ export function splitGlobals(argv: readonly string[]): { found: Found; rest: str
     }
     if (command !== undefined && COMMAND_LAUNCH_NAMES[command]?.includes(name)) {
       rest.push(token);
+      if (!split && index < argv.length) {
+        rest.push(argv[index] as string);
+        index += 1;
+      }
       continue;
     }
     const hint = LAUNCH_HINTS[name];

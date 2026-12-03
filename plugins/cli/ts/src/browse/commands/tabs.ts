@@ -75,10 +75,12 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
 }
 
 export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
-  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool" });
+  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool", "--profile": "value" });
   const state = ctx.state;
   await state.connect();
   const action = args[0] ?? "list";
+  const profile = (options["profile"] as string | undefined) ?? null;
+  if (profile !== null && action !== "new") throw new Usage("tab --profile only applies to `tab new`");
   if (action === "list") {
     await state.refreshTargets();
     const tabs = state.describeTabs(await appTabMap(state));
@@ -86,8 +88,8 @@ export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   if (action === "new") {
     const label = (options["label"] as string | undefined) ?? null;
-    const page = await newTab(ctx, args[1] ?? null, label, false, wantsShow(ctx, options), abandonedTab(ctx), null, options["background"] !== true);
-    return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url }, page.url || "about:blank");
+    const page = await newTab(ctx, args[1] ?? null, label, false, wantsShow(ctx, options), abandonedTab(ctx), null, options["background"] !== true, profile);
+    return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url, ...(profile ? { profile } : {}) }, page.url || "about:blank");
   }
   if (action === "close") return closeTab(ctx, args[1]);
   let targetId: string;
