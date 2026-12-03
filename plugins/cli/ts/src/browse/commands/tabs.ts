@@ -39,7 +39,8 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
     throw new BrowseError(`Tab [${state.tabId(targetId)}] is already being closed (an earlier \`tab close\` was interrupted)`, null, "tab_closing");
   }
   if (!state.opened.has(targetId)) await state.readoptOpenedTabs();
-  if (!state.opened.has(targetId)) {
+  const cliOpened = state.opened.has(targetId) || (!options.detachBorrowed && state.registry.isCliOpened(state.instance, targetId));
+  if (!cliOpened) {
     if (options.detachBorrowed) {
       const tab = state.tabId(targetId);
       if (state.current === targetId) state.current = null;

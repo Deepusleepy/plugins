@@ -1,0 +1,213 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import "./libc-loaded.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { closeTab } from "../src/browse/commands/tabs.ts";
+import { Ctx } from "../src/browse/commands/ctx.ts";
+import { BrowseError } from "../src/browse/daemon-errors.ts";
+import { browseDir, closeFd, takeLock } from "../src/browse/paths.ts";
+import { Registry } from "../src/browse/state/registry.ts";
+import { State } from "../src/browse/state/state.ts";
+import { FakeBrowser } from "./m3/core-helpers.ts";
+
+const dirs: string[] = [];
+
+function scratchDir(): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ardia-tab-handoff-")));
+  dirs.push(dir);
+  return dir;
+}
+
+afterAll(() => {
+  for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function sessionState(fd: number, key: string, session: string, browser: FakeBrowser, targets: Record<string, unknown>[], instance = "inst"): State {
+  const state = new State(
+    { session, key, owner: key, browseFd: fd, dataDir: null, dataRoot: null, noAutoDialog: false, pinTab: false },
+    async () => ({ ws: "ws://fake", source: "port", explicit: true, active: null, instance: null }),
+  );
+  state.browser = browser as unknown as State["browser"];
+  state.instance = instance;
+  for (const info of targets) state.targetInfos.set(String(info["targetId"]), info);
+  return state;
+}
+
+describe("shared CLI-opened tab ownership hand-off", () => {
+  test("closing session A hands off a shared CLI tab to session B so B cleanly closes it", async () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "a".repeat(24);
+    const keyB = "b".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "sess-a");
+      const regB = new Registry(fd, keyB, "sess-b");
+      regA.noteOpened("inst", "T1");
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+
+      const first = regA.reserveCloseOrHandoff("inst", "T1");
+      expect(first.reserved).toBe(false);
+      expect(first.users).toEqual(["sess-b"]);
+      expect(first.handedTo).toBe("sess-b");
+      regA.forget();
+      closeFd(lockA);
+
+      expect(regB.adoptOwned("inst", true)).toEqual(["T1"]);
+      const second = regB.reserveCloseOrHandoff("inst", "T1");
+      expect(second.reserved).toBe(true);
+      regB.finishClose("inst", "T1");
+      expect(regB.adoptOwned("inst")).toEqual([]);
+    } finally {
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("three sessions sharing a CLI tab chain hand-offs until the last session closes it", () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "1".repeat(24);
+    const keyB = "2".repeat(24);
+    const keyC = "3".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    const lockC = takeLock(`${keyC}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "a");
+      const regB = new Registry(fd, keyB, "b");
+      const regC = new Registry(fd, keyC, "c");
+      regA.noteOpened("inst", "T1");
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+      regC.noteUsing("inst", "T1");
+
+      const closeA = regA.reserveCloseOrHandoff("inst", "T1");
+      expect(closeA.reserved).toBe(false);
+      expect(closeA.handedTo).toBe("b");
+      regA.forget();
+      closeFd(lockA);
+
+      expect(regB.adoptOwned("inst", true)).toEqual(["T1"]);
+      const closeB = regB.reserveCloseOrHandoff("inst", "T1");
+      expect(closeB.reserved).toBe(false);
+      expect(closeB.handedTo).toBe("c");
+      regB.forget();
+      closeFd(lockB);
+
+      expect(regC.adoptOwned("inst", true)).toEqual(["T1"]);
+      const closeC = regC.reserveCloseOrHandoff("inst", "T1");
+      expect(closeC.reserved).toBe(true);
+      regC.finishClose("inst", "T1");
+    } finally {
+      closeFd(lockC);
+      closeFd(fd);
+    }
+  });
+
+  test("if the opening session crashes without forget(), the remaining live session adopts and closes the tab", async () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "c".repeat(24);
+    const keyB = "d".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "crashed");
+      regA.noteOpened("inst", "T1");
+      regA.noteUsing("inst", "T1");
+
+      const targets = [{ targetId: "T1", type: "page", url: "https://example.com/", title: "Ex" }];
+      const browser = new FakeBrowser((method) => (method === "Target.getTargets" ? { targetInfos: targets } : undefined));
+      const stateB = sessionState(fd, keyB, "survivor", browser, targets);
+      stateB.current = "T1";
+
+      closeFd(lockA);
+
+      const closed = await closeTab(new Ctx(stateB, {}, "/", {}, null, "tab"), undefined);
+      expect((closed.data as Record<string, unknown>)["targetId"]).toBe("T1");
+      expect(browser.methods()).toContain("Target.closeTarget");
+    } finally {
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("session B can close a CLI-opened tab after A moves on, gets tab_in_use while A still uses it, and never closes user tabs", async () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "e".repeat(24);
+    const keyB = "f".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const targets = [
+        { targetId: "T1", type: "page", url: "https://cli.example/", title: "CLI" },
+        { targetId: "T2", type: "page", url: "https://other.example/", title: "Other" },
+        { targetId: "USER", type: "page", url: "https://user.example/", title: "User" },
+      ];
+      const browser = new FakeBrowser((method) => (method === "Target.getTargets" ? { targetInfos: targets } : undefined));
+
+      const stateA = sessionState(fd, keyA, "sess-a", browser, targets);
+      const stateB = sessionState(fd, keyB, "sess-b", browser, targets);
+      stateA.opened.add("T1");
+      stateA.registry.noteOpened("inst", "T1");
+      stateA.current = "T1";
+      stateB.current = "T1";
+
+      let caught: unknown;
+      try {
+        await closeTab(new Ctx(stateB, {}, "/", {}, null, "tab"), "T1");
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(BrowseError);
+      expect((caught as BrowseError).code).toBe("tab_in_use");
+
+      let userErr: unknown;
+      try {
+        await closeTab(new Ctx(stateB, {}, "/", {}, null, "tab"), "USER");
+      } catch (error) {
+        userErr = error;
+      }
+      expect((userErr as BrowseError).text).toContain("is one of the user's tabs");
+
+      stateA.current = "T2";
+      const closed = await closeTab(new Ctx(stateB, {}, "/", {}, null, "tab"), "T1");
+      expect((closed.data as Record<string, unknown>)["targetId"]).toBe("T1");
+      expect(browser.methods()).toContain("Target.closeTarget");
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+
+  test("concurrent close where non-owner runs adoptOwned(closing=true) first releases its using entry so owner closes the tab", () => {
+    const root = scratchDir();
+    const fd = browseDir(root);
+    const keyA = "4".repeat(24);
+    const keyB = "5".repeat(24);
+    const lockA = takeLock(`${keyA}.lock`, fd);
+    const lockB = takeLock(`${keyB}.lock`, fd);
+    try {
+      const regA = new Registry(fd, keyA, "owner");
+      const regB = new Registry(fd, keyB, "guest");
+      regA.noteOpened("inst", "T1");
+      regA.noteUsing("inst", "T1");
+      regB.noteUsing("inst", "T1");
+
+      expect(regB.adoptOwned("inst", true)).toEqual([]);
+      const outcome = regA.reserveCloseOrHandoff("inst", "T1");
+      expect(outcome.reserved).toBe(true);
+      regA.finishClose("inst", "T1");
+    } finally {
+      closeFd(lockA);
+      closeFd(lockB);
+      closeFd(fd);
+    }
+  });
+});

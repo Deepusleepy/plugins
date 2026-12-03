@@ -565,7 +565,13 @@ export class State extends Refs implements temptabs.TempTabState {
     if (this.needsPairingBeforeClose()) await appTabMap(this, CLOSE_PAIR_TIMEOUT).catch(() => undefined);
   }
 
+  adoptHandedOffTabs(closing = false): void {
+    if (this.instance === null) return;
+    for (const targetId of this.registry.adoptOwned(this.instance, closing)) this.opened.add(targetId);
+  }
+
   async readoptOpenedTabs(): Promise<void> {
+    this.adoptHandedOffTabs();
     if (this.ownsSessionTabs()) await appTabMap(this).catch(() => undefined);
   }
 
@@ -958,6 +964,7 @@ export class State extends Refs implements temptabs.TempTabState {
   }
 
   describeTabs(appTabs: ReadonlyMap<string, string> | null = null): TabRow[] {
+    this.adoptHandedOffTabs();
     const [openedElsewhere, usedElsewhere] = this.registry.others(this.instance);
     const hidden = this.registry.hidden(this.instance);
     if (this.current !== null) hidden.delete(this.current);
