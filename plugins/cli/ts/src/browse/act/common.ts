@@ -34,7 +34,7 @@ export function asRecord(value: unknown): Record<string, unknown> {
 }
 
 export const LOST_KINDS: readonly [string, readonly string[]][] = [
-  ["pointer", ["mousedown", "mouseup", "pointerdown", "pointerup", "click", "mousemove"]],
+  ["pointer", ["mousedown", "mouseup", "pointerdown", "pointerup", "pointercancel", "click", "mousemove"]],
   ["keys", ["keydown", "keyup"]],
   ["text", ["beforeinput", "input"]],
   ["wheel", ["wheel"]],
@@ -49,7 +49,45 @@ export function delivered(now: Counts, before: Counts, name: string): number {
   return Math.max(...name.split("|").map((part) => Number(now[part] ?? 0) - Number(before[part] ?? 0)));
 }
 
-export type Postcondition = { prepare: () => Promise<void>; landed: () => Promise<boolean> };
+export type Postcondition = { prepare: () => Promise<void>; landed: (partial?: boolean) => Promise<boolean> };
+
+const CLICK_STATE_JS = `(el) => {
+  if (!el || !el.isConnected) return null;
+  return {
+    expanded: el.getAttribute("aria-expanded"),
+    pressed: el.getAttribute("aria-pressed"),
+    selected: el.getAttribute("aria-selected"),
+    ariaChecked: el.getAttribute("aria-checked"),
+    dataState: el.getAttribute("data-state"),
+    open: el.hasAttribute("open"),
+    checked: "checked" in el ? Boolean(el.checked) : null,
+    controls: el.getAttribute("aria-controls"),
+  };
+}`;
+
+export function clickStateChanged(page: Page, element: Element): Postcondition {
+  let before: Record<string, unknown> | null = null;
+  const read = async (): Promise<Record<string, unknown> | null> => {
+    try {
+      const value = await page.call(CLICK_STATE_JS, [element], { frame: element.frame, read: true });
+      return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+    } catch (error) {
+      if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return null;
+      throw error;
+    }
+  };
+  return {
+    prepare: async () => {
+      before = await read();
+    },
+    landed: async (partial = false) => {
+      if (before === null) return false;
+      const after = await read();
+      if (after === null) return partial;
+      return Object.keys(before).some((key) => before![key] !== after[key]);
+    },
+  };
+}
 
 export function textInserted(page: Page, frame: string | null, text: string): Postcondition {
   let ready = false;
@@ -131,7 +169,8 @@ export async function expectInput<T>(
   const needs = typeof needsOrFn === "function" ? needsOrFn() : needsOrFn;
   const names = Object.keys(needs);
   if (names.length === 0 || (before["activeFrame"] && names.some((name) => KEY_EVENTS.some((key) => name.includes(key))))) return result;
-  const deadline = monotonic() + budget(page, DELIVERY_TIMEOUT);
+  const started = monotonic();
+  const deadline = started + budget(page, DELIVERY_TIMEOUT);
   for (;;) {
     let now: Counts;
     try {
@@ -148,11 +187,16 @@ export async function expectInput<T>(
       if (delivered(now, before, "mousedown") < delivered(now, before, "pointerdown")) flag("input_mouse_events_cancelled", true);
       return result;
     }
+    const anyDelivered = names.some((name) => delivered(now, before, name) > 0);
+    if (postcondition !== null && anyDelivered && monotonic() - started >= 0.1 && (await postcondition.landed(true))) {
+      if (delivered(now, before, "mousedown") < delivered(now, before, "pointerdown")) flag("input_mouse_events_cancelled", true);
+      return result;
+    }
     if (monotonic() >= deadline) {
       const listed = missing.flatMap((name) => name.split("|")).join(" or ");
       if (names.every((name) => delivered(now, before, name) === 0)) {
         if (names.some((name) => KEY_EVENTS.some((key) => name.includes(key))) && (await focusInOtherFrame(page, frame))) return result;
-        if (postcondition !== null && (await postcondition.landed())) {
+        if (postcondition !== null && (await postcondition.landed(false))) {
           flag("input_confirmed_by_text", true);
           return result;
         }
@@ -161,6 +205,10 @@ export async function expectInput<T>(
         }
         flagLost(needs);
         throw new BrowseError(fill(NOT_DELIVERED, { action, missing: names.join("/").replaceAll("|", "/") }), { missing }, "input_not_delivered");
+      }
+      if (postcondition !== null && (await postcondition.landed(true))) {
+        if (delivered(now, before, "mousedown") < delivered(now, before, "pointerdown")) flag("input_mouse_events_cancelled", true);
+        return result;
       }
       throw new OutcomeUnknown(action.toLowerCase(), fill(PARTLY_DELIVERED, { missing: listed }));
     }
