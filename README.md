@@ -13,8 +13,11 @@ Install the `ardia` command: in Ardia, open **Settings**, search for **command l
 |---|---|---|
 | [`cli`](plugins/cli) | The `ardia` command: drive Ardia, read pages and run its commands from your terminal or an agent. Built into Ardia: install it in one click from **Settings › Plugins**. | Ardia on macOS |
 | [`compact-command-bar`](plugins/compact-command-bar/plugin.json) | ⌘T stops listing your pinned tabs and Top Apps, and shows at most 5 open tabs before you type. Typing still finds every tab. | Ardia 0.2.46-nightly.4 |
+| [`project-notes`](plugins/project-notes) | Local Markdown notebooks with search, note links, and backlinks. Open next to any tab. | Ardia 0.2.50 on macOS |
 
 ## Install
+
+For Project Notes, see its [manual install steps](plugins/project-notes/README.md#try-it-in-ardia). The settings-only script below does not install it.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mantrakp04/ardia-plugins/main/install.sh | sh -s -- compact-command-bar

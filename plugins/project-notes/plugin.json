@@ -1,0 +1,19 @@
+{
+  "manifest": 2,
+  "name": "project-notes",
+  "title": "Project Notes",
+  "description": "Keep searchable, linked Markdown notes beside your tabs, without sending them anywhere.",
+  "version": "0.1.0",
+  "requires": "0.2.50",
+  "icon": "note.text",
+  "keywords": ["notes", "markdown", "project", "backlinks"],
+  "contributes": {
+    "commands": [
+      { "name": "open", "title": "Open Project Notes", "open": "tab" },
+      { "name": "beside", "title": "Open Project Notes Beside This Tab", "open": "split" }
+    ],
+    "panels": [
+      { "id": "default", "title": "Project Notes", "icon": "note.text", "mode": "tab", "file": "page/index.html" }
+    ]
+  }
+}

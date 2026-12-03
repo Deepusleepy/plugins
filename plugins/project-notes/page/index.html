@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Project Notes</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="model.js"></script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <h1>Project Notes</h1>
+    <p>Local Markdown notebooks. No account or network access.</p>
+  </header>
+  <main>
+    <nav aria-label="Notebooks and notes">
+      <label for="notebook">Notebook</label>
+      <select id="notebook"></select>
+      <form id="add-notebook">
+        <label for="notebook-name">New notebook</label>
+        <div class="row"><input id="notebook-name" maxlength="80" required><button>Add</button></div>
+      </form>
+      <label for="search">Find a note</label>
+      <input id="search" type="search" placeholder="Search title or text">
+      <button id="new-note" type="button">New note</button>
+      <ul id="notes" aria-label="Notes in this notebook"></ul>
+    </nav>
+    <section aria-label="Note editor">
+      <p id="status" role="status" aria-live="polite">Opening local storage…</p>
+      <form id="editor" hidden>
+        <label for="title">Title</label>
+        <input id="title" required maxlength="80" autocomplete="off">
+        <label for="body">Markdown</label>
+        <textarea id="body" maxlength="100000" spellcheck="false" placeholder="Write a note. Link to another note with [[Its title]]."></textarea>
+        <div class="row">
+          <button type="submit">Save note</button>
+          <button type="button" id="reload">Reload saved note</button>
+          <button type="button" id="delete">Delete note</button>
+        </div>
+        <div id="confirm-delete" class="row" hidden>
+          <span>Delete this note from this device?</span>
+          <button type="button" id="do-delete">Delete permanently</button>
+          <button type="button" id="cancel-delete">Cancel</button>
+        </div>
+      </form>
+      <section id="references" hidden aria-label="Note links">
+        <h2>Links</h2><ul id="links"></ul>
+        <h2>Backlinks</h2><ul id="backlinks"></ul>
+      </section>
+    </section>
+  </main>
+</body>
+</html>
