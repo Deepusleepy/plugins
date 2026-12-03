@@ -1,5 +1,6 @@
 --version ts
 --help ts
+triage ts
 tabs ts
 groups ts
 windows ts
