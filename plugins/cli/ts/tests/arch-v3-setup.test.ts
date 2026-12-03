@@ -249,20 +249,31 @@ describe("parallel agents get their own sessions", () => {
   ]);
   const cwd = process.cwd();
 
-  test("an agent's shell and its MCP server share one session; other agents get others", () => {
-    const fromShell = deriveAutoSession(cwd, tree, 101, "");
-    const fromMcp = deriveAutoSession(cwd, tree, 102, "");
-    const codex = deriveAutoSession(cwd, tree, 201, "");
-    const cursor = deriveAutoSession(cwd, tree, 300, "");
-    expect(fromShell).toBe(fromMcp);
-    expect(new Set([fromShell, codex, cursor]).size).toBe(3);
+  test("wrappers, per-turn shells, python subprocesses, and MCP share one stable session per worktree", () => {
+    const withWrappers = rows([
+      [100, 1, "claude", "Mon Nov 24 10:00:00 2026"],
+      [101, 100, "/bin/zsh", "Mon Nov 24 10:00:05 2026"],
+      [102, 100, "ardia", "Mon Nov 24 10:00:06 2026"],
+      [103, 101, "rtk", "Mon Nov 24 10:00:07 2026"],
+      [104, 101, "python3", "Mon Nov 24 10:00:08 2026"],
+      [201, 1, "zsh", "Mon Nov 24 10:01:01 2026"],
+      [300, 1, "Cursor Helper (Plugin)", "Mon Nov 24 10:02:00 2026"],
+    ]);
+    const fromShell = deriveAutoSession(cwd, withWrappers, 101, "");
+    const fromMcp = deriveAutoSession(cwd, withWrappers, 102, "");
+    const fromRtk = deriveAutoSession(cwd, withWrappers, 103, "");
+    const fromPython = deriveAutoSession(cwd, withWrappers, 104, "");
+    const fromPerTurnShell = deriveAutoSession(cwd, withWrappers, 201, "");
+    const fromOtherLauncher = deriveAutoSession(cwd, withWrappers, 300, "");
+    expect(new Set([fromShell, fromMcp, fromRtk, fromPython, fromPerTurnShell, fromOtherLauncher]).size).toBe(1);
+    expect(fromShell).toMatch(/^a-[0-9a-f]{10}$/u);
   });
 
-  test("worktrees and ARDIA_AGENT_ID split one launcher into separate sessions, and an empty salt keeps old ids", () => {
-    const launcher = tree.get(100) as ProcessRow;
-    expect(autoSessionId(launcher, "/repo")).toBe(autoSessionId(launcher, "/repo", ""));
-    expect(autoSessionId(launcher, "/repo")).not.toBe(autoSessionId(launcher, "/repo-wt"));
-    expect(autoSessionId(launcher, "/repo", "agent-a")).not.toBe(autoSessionId(launcher, "/repo", "agent-b"));
+  test("worktrees and ARDIA_AGENT_ID split sessions stably", () => {
+    expect(autoSessionId("/repo")).toBe(autoSessionId("/repo", ""));
+    expect(autoSessionId("/repo")).not.toBe(autoSessionId("/repo-wt"));
+    expect(autoSessionId("/repo", "agent-a")).not.toBe(autoSessionId("/repo", "agent-b"));
+    expect(deriveAutoSession(cwd, tree, 101, "agent-a")).not.toBe(deriveAutoSession(cwd, tree, 101, "agent-b"));
   });
 
   test("ardia mcp registers its automatic session, and refreshes it at most once a minute", async () => {

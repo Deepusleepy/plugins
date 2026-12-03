@@ -260,6 +260,7 @@ export function refusedCall(given: unknown): Answer | null {
   if (argv.length === 1 && /\s/u.test(argv[0] as string)) return { ok: false, error: UNPARSED_CALL, code: "usage" };
   const name = canonical(argv[0] as string);
   if (name === "batch") return { ok: false, error: "batch can't run inside a script; loop in the script instead", code: "usage" };
+  if (name === "close") return { ok: false, error: "close can't run inside a script; pass --close to auto-close tabs opened in this run without discarding the return value, or call closeTabs()", code: "usage" };
   if (REFUSED.includes(name)) return { ok: false, error: `${name} can't run inside a script`, code: "usage" };
   if (!Object.hasOwn(OWNERS, name) && !Object.hasOwn(SKIPPED, name)) return { ok: false, error: UNKNOWN_CALL, code: "usage" };
   return null;

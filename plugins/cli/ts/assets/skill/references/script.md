@@ -13,7 +13,7 @@ EOF
 
 - Inline: `ardia repl 'return await page.title()'` or `ardia repl -e 'return await page.title()'`
 - File: `ardia repl -f task.js` or `ardia repl task.js`
-- Auto-cleanup: `ardia repl --close <<'EOF' ... EOF` closes every tab opened during that call when it finishes (even on error).
+- Auto-cleanup: `ardia repl --close <<'EOF' ... EOF` or `ardia browse script --close <<'EOF' ... EOF` closes every tab opened during that call when it finishes (even on error) without discarding the return value.
 - Reset scope: `ardia repl --reset` clears persistent REPL variables (keeps `state`).
 - Save large output: `ardia repl --out rows.json <<'EOF' ... EOF` (`.csv` writes a table).
 - Timeout: `ardia repl --timeout 3m` (default 90s, max 10m).
@@ -114,4 +114,4 @@ const matches = await p.$$eval('tr', (rows, min) =>
 - Frames: `const frame = (await p.frames()).find((f) => f.url.includes('/embed/')); await frame.$$eval('li', ...);`
 - Receipts & assertions: pass `{ receipt: true }` to an action (or use `p.act.click(sel)`) to inspect URL/title/DOM changes, and `await p.assertText('Saved', { timeout: 3000 })`.
 - Persistence: top-level `const`/`let`/`var`/`function` bindings survive across `ardia repl` calls; `state` survives even timeouts and `--reset`.
-- Raw fallback: `browse('network', 'requests')` runs any `ardia browse` command and returns `{ text, data }`.
+- Raw fallback: `browse('network', 'requests')` runs any `ardia browse` command and returns `{ text, data }`. `browse('close')` is refused inside a script so it cannot end the daemon mid-run or discard your return value; pass `--close`, wrap tabs in `withTab`/`withTabs`, or call `closeTabs()` instead.
