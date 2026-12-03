@@ -13,6 +13,10 @@ const TS_ONLY_METRICS = ["remedy_shown", "did_you_mean"];
 const NEW_SKILL_FILES = ["references/commands.md"];
 const ERROR_TAG = /^(✗ [^\n]*(?:\n(?!✗ |  remedy: )[^\n]*)*?) \(([a-z][a-z0-9_]*)\)(?:\n  remedy: [^\n]*)?(?=\n|$)/gmu;
 const REMEDY_LINE = /\n {2}remedy: ardia [^\n]*(?=\n|$)/gu;
+// The Python-era capture predates this native-only command. Match just its exact root help row,
+// including the narrow-terminal wrap, rather than ignoring any other help changes.
+const TRIAGE_HELP = /^    triage    diagnose an Ardia issue \(ardia triage(?: |\n {14})--help\)\n/mu;
+const ROOT_USAGE = "usage: ardia [-h] [--version] [--skill] <command> ...\n";
 const MARKER_HASH = /^ {2}"hash": "[0-9a-f]{64}",\n/mu;
 const METRIC_TEXT = new RegExp(`(?:,\\s*"(?:${TS_ONLY_METRICS.join("|")})":\\s*(?:true|false)|"(?:${TS_ONLY_METRICS.join("|")})":\\s*(?:true|false),\\s*)`, "gu");
 const SKILL_FOLDER = /(?:^|\/)(?:\.agents|\.claude|\.cursor|\.config\/opencode|\.opencode)\/skills\/ardia\/(.+)$/u;
@@ -23,6 +27,7 @@ export const RULES: Record<string, string> = {
     "the `(code)` tag the client adds at the end of a `✗` failure, the `  remedy: <command>` line after it, a `--json` failure's `\"remedy\"` key and the `remedy_shown` and `did_you_mean` telemetry flags are dropped from what the program printed and sent, since the captured outcomes predate them (src/browse/remedies.ts)",
   "skill-docs":
     "the shipped skill's generated parts changed (the command index in SKILL.md, the error code table in references/troubleshooting.md, the new references/commands.md and the marker's content hash): the current text reads as the captured one (fixtures/frozen), commands.md and the marker's `hash` are dropped, and `output_chars` moves by the difference",
+  "root-triage-help": "the new triage row is omitted from root help when comparing with the older capture",
   "help-text": "the browse overview and the command help entries that changed read as the captured ones (fixtures/frozen/browse-help.json), with `output_chars` moved by the difference",
 };
 
@@ -90,7 +95,7 @@ export function withoutRemedies(text: string): string {
 
 export function designedText(text: string): { text: string; delta: number } {
   const plain = withoutRemedies(text);
-  const out = swapped(withoutNewSkillSections(plain));
+  const out = swapped(withoutNewSkillSections(plain.startsWith(ROOT_USAGE) ? plain.replace(TRIAGE_HELP, "") : plain));
   return { text: out, delta: codePoints(out).length - codePoints(plain).length };
 }
 
