@@ -729,8 +729,17 @@ export class Page {
 
   async enableNetwork(again = false): Promise<void> {
     if (this.networkOn && !again) return;
+    if (this.networkWatched && !this.networkOn && !again) {
+      try {
+        await this.send("Network.disable");
+      } catch (error) {
+        if (!quiet(error)) throw error;
+      }
+      this.networkWatched = false;
+    }
     await this.send("Network.enable", { maxTotalBufferSize: 50 * 1024 * 1024, maxResourceBufferSize: 10 * 1024 * 1024 });
     this.networkOn = true;
+    this.networkWatched = false;
   }
 
   onChildEvent(session: string, method: string, params: Json): void {
