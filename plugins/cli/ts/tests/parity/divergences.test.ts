@@ -45,3 +45,11 @@ test("a remedy inside a successful payload or a successful batch row is never dr
   const okRow = '[{"command":["read"],"success":true,"result":null,"error":null,"remedy":"ardia keep"},{"command":["click"],"success":false,"result":null,"error":"e","code":"stale_ref","remedy":"ardia browse snapshot -i"}]';
   expect(withoutRemedies(okRow)).toBe('[{"command":["read"],"success":true,"result":null,"error":null,"remedy":"ardia keep"},{"command":["click"],"success":false,"result":null,"error":"e","code":"stale_ref"}]');
 });
+
+test("the native triage help row is omitted only from the captured root help", () => {
+  const usage = "usage: ardia [-h] [--version] [--skill] <command> ...\n";
+  const row = "    triage    diagnose an Ardia issue (ardia triage\n              --help)\n";
+  const rest = "    feedback  report a problem\n";
+  expect(designedText(usage + row + rest)).toEqual({ text: usage + rest, delta: -row.length });
+  expect(designedText(row + rest)).toEqual({ text: row + rest, delta: 0 });
+});
