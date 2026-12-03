@@ -132,6 +132,9 @@ async function main(words: string[]): Promise<number> {
   if (words.length === 2 && words[0] === SCRIPT_RUNNER_ARGUMENT) return (await import("./browse/script/runner.ts")).runnerMain(words[1] as string);
   const routed = takeMarker(words);
   const argv = routed?.argv ?? words;
+  if (routed === undefined && !process.env.ARDIA_BROWSE_FOR_PLUGIN && argv[0] === "triage" && servesNatively("triage")) {
+    return (await import("./triage.ts")).serveTriage(argv.slice(1));
+  }
   try {
     loadLibc();
   } catch (error) {
