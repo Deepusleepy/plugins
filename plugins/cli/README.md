@@ -21,6 +21,21 @@ It declares:
 
 It has no helper, page or tools.
 
+## Triage a problem
+
+```sh
+ardia triage                         # print a prompt you can review or paste
+ardia triage --agent codex            # launch your installed Codex in a terminal
+ardia triage --agent claude --app-version 0.2.49
+```
+
+Triage works even if Ardia won't open. It tells the agent which CLI ran, asks which app build actually
+had the problem, points you at known issues and release tags, and helps draft an issue for you to review.
+It doesn't read logs, profiles, tabs or settings, and doesn't post or edit anything. Share only reviewed,
+redacted evidence. An explicit `--agent` starts the provider with its own sign-in in a temporary directory
+and restricted tooling. If the installed agent does not support those options, use `ardia triage --print`.
+Pass `--model MODEL` only with `--agent`.
+
 ## Build
 
 ```sh
