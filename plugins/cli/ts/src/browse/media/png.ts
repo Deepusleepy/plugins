@@ -1,4 +1,5 @@
 import { crc32 as zlibCrc32, deflateSync, inflateSync } from "node:zlib";
+import { pngCompareNative, pngPackRgbaNative, pngUnfilterNative } from "../../libc.ts";
 import { roundTo } from "../../pylib/format.ts";
 import { BrowseError } from "../daemon-errors.ts";
 
@@ -87,6 +88,9 @@ export function decodePng(data: Uint8Array): Image {
     throw new PngCorrupt(`Error while decompressing data: ${(error as Error).message}`);
   }
   const stride = width * channels;
+  if (height > 0 && raw.length < height * (stride + 1)) throw new PngCorrupt("truncated row");
+  const nativeOut = pngUnfilterNative(raw, width, height, channels);
+  if (nativeOut !== null) return new Image(width, height, nativeOut);
   const padded = (stride + 3) & ~3;
   let lineBuffer = new ArrayBuffer(padded);
   let previousBuffer = new ArrayBuffer(padded);
@@ -131,8 +135,11 @@ function chunk(kind: string, body: Uint8Array): Uint8Array {
 
 export function encodePng(image: Image): Uint8Array {
   const stride = image.width * 4;
-  const rows = new Uint8Array((stride + 1) * image.height);
-  for (let y = 0; y < image.height; y += 1) rows.set(image.pixels.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  let rows = pngPackRgbaNative(image.pixels, image.width, image.height);
+  if (rows === null) {
+    rows = new Uint8Array((stride + 1) * image.height);
+    for (let y = 0; y < image.height; y += 1) rows.set(image.pixels.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  }
   const header = new Uint8Array(13);
   const view = new DataView(header.buffer);
   view.setUint32(0, image.width);
@@ -150,11 +157,19 @@ export function comparePixels(a: Image, b: Image, threshold: number): { result: 
     return { result: { match: false, reason: `size differs: ${a.width}x${a.height} vs ${b.width}x${b.height}`, diffPixels: null, totalPixels: b.width * b.height }, diff: null };
   }
   const limit = (threshold * 441.67) ** 2;
-  const diff = new Image(a.width, a.height, new Uint8Array(a.width * a.height * 4));
+  const count = a.width * a.height;
+  const nativeCompared = pngCompareNative(a.pixels, b.pixels, a.width, a.height, limit);
+  if (nativeCompared !== null) {
+    const [changed, diffPixels] = nativeCompared;
+    return {
+      result: { match: changed === 0, diffPixels: changed, totalPixels: count, diffPercent: roundTo((changed * 100) / count, 3) },
+      diff: new Image(a.width, a.height, diffPixels),
+    };
+  }
+  const diff = new Image(a.width, a.height, new Uint8Array(count * 4));
   const out32 = new Uint32Array(diff.pixels.buffer);
   const pa = a.pixels;
   const pb = b.pixels;
-  const count = a.width * a.height;
   let changed = 0;
   for (let p = 0, i = 0; p < count; p += 1, i += 4) {
     const r = pb[i] as number;

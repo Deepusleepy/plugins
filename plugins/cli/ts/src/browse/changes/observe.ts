@@ -1,6 +1,6 @@
 import { pyLen, pyStrip } from "../../pylib/str.ts";
 import { redact } from "../../redact.ts";
-import { Cancelled, later, shield, sleep, untilCancelled } from "../cdp/cancel.ts";
+import { Cancelled, checkCancelled, currentSignal, later, shield, sleep, untilCancelled } from "../cdp/cancel.ts";
 import type { Ctx } from "../commands/ctx.ts";
 import { parse } from "../commands/parse.ts";
 import { BrowseError, CdpError, ConnectionLost, Gated, Usage } from "../daemon-errors.ts";
@@ -116,6 +116,8 @@ function dict(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
 }
 
+export const activeWatch = new WeakMap<Page, NetworkWatch>();
+
 export class NetworkWatch {
   enabledHere = false;
   watching = false;
@@ -128,11 +130,43 @@ export class NetworkWatch {
   navigationError: string | null = null;
   readonly limit: number;
   readonly stale: number;
+  private readonly wakeWaiters = new Set<() => void>();
   readonly listener: Listener = (eventPage, method, params) => this.onEvent(eventPage, method, params);
 
   constructor(readonly page: Page) {
     this.limit = budget(page, SETTLE_LIMIT);
     this.stale = (this.limit / SETTLE_LIMIT) * STALE_REQUEST;
+  }
+
+  private notify(): void {
+    if (this.wakeWaiters.size === 0) return;
+    const waiters = [...this.wakeWaiters];
+    this.wakeWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private waitOrWake(seconds: number): Promise<void> {
+    const signal = currentSignal();
+    checkCancelled(signal);
+    const ms = Math.max(0, Math.ceil(seconds * 1000));
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const done = (error?: unknown) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        this.wakeWaiters.delete(onWake);
+        signal?.removeEventListener("abort", onAbort);
+        if (error !== undefined) reject(error);
+        else resolve();
+      };
+      const onWake = () => done();
+      const onAbort = () => done(new Cancelled());
+      this.wakeWaiters.add(onWake);
+      const timer = setTimeout(() => done(), ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
   }
 
   private touch(entry: RequestRecord): void {
@@ -200,6 +234,7 @@ export class NetworkWatch {
       this.touch(entry);
       const redirect = dict(params["redirectResponse"]);
       if (params["redirectResponse"] && redirect["status"] !== undefined && redirect["status"] !== null) entry.statuses.push(redirect["status"]);
+      this.notify();
     } else {
       const entry = this.records.get(requestId);
       if (entry === undefined) return;
@@ -209,8 +244,11 @@ export class NetworkWatch {
         if (response["status"] !== undefined && response["status"] !== null) entry.statuses.push(response["status"]);
         entry.mime = String(response["mimeType"] || "");
         entry.answered = true;
-      } else if (method === "Network.loadingFinished") entry.done = true;
-      else if (method === "Network.loadingFailed") {
+        this.notify();
+      } else if (method === "Network.loadingFinished") {
+        entry.done = true;
+        this.notify();
+      } else if (method === "Network.loadingFailed") {
         entry.done = true;
         entry.failed = params["canceled"] ? "canceled" : [...String(params["errorText"] || "failed")].slice(0, 200).join("");
         const navigationFailed = entry.type === "Document" && !params["canceled"] && (entry.frame === null || entry.frame === this.page.mainFrame);
@@ -218,12 +256,14 @@ export class NetworkWatch {
           this.navigationError = entry.failed;
           flag("navigation_net_error", true);
         }
+        this.notify();
       }
     }
   }
 
   async start(): Promise<void> {
     this.page.state.listeners.push(this.listener);
+    activeWatch.set(this.page, this);
     this.watching = true;
     this.lastEvent = monotonic();
     if (this.page.networkOn || this.page.networkWatched) {
@@ -292,22 +332,28 @@ export class NetworkWatch {
     for (;;) {
       const now = monotonic();
       const quiet = this.foreground() || this.ignored > 0 ? waitQuiet : firstQuiet;
-      let waiting = this.watching && (this.busy() || now - Math.max(this.lastEvent, started) < quiet);
+      const busy = this.watching && this.busy();
+      const since = now - Math.max(this.lastEvent, started);
+      let waiting = this.watching && (busy || since < quiet);
       if (!waiting && pageBusy !== null) waiting = await pageBusy();
       if (!waiting) {
         if (this.ignored > 0) flag("settle_ignored_background", true);
         return true;
       }
       if (now >= deadline) return false;
-      await sleep(step);
+      const left = deadline - now;
+      const waitFor = busy ? Math.min(step, left) : since < quiet ? Math.min(Math.max(quiet - since, 0.002), left) : Math.min(step, left);
+      await this.waitOrWake(waitFor);
     }
   }
 
   async stop(): Promise<void> {
+    if (activeWatch.get(this.page) === this) activeWatch.delete(this.page);
     const listeners = this.page.state.listeners;
     const at = listeners.indexOf(this.listener);
     if (at >= 0) listeners.splice(at, 1);
     this.watching = false;
+    this.notify();
     if (!this.enabledHere) return;
     this.enabledHere = false;
     if (this.page.networkOn || this.page.sessionId === null) return;
@@ -429,13 +475,19 @@ export async function settleReaction(state: State, name: string | null = null, a
         break;
       }
       const reacted = watch["sinceLast"] !== null && watch["sinceLast"] !== undefined;
-      if (Number(watch["sinceInput"]) >= limit * 1000) break;
-      if (Number(watch["sinceInput"]) >= REACTION_WINDOW * 1000 && !watch["busy"] && (!reacted || Number(watch["sinceLast"]) >= REACTION_QUIET * 1000)) {
+      const sinceInput = Number(watch["sinceInput"]);
+      const sinceLast = reacted ? Number(watch["sinceLast"]) : 0;
+      if (sinceInput >= limit * 1000) break;
+      if (sinceInput >= REACTION_WINDOW * 1000 && !watch["busy"] && (!reacted || sinceLast >= REACTION_QUIET * 1000)) {
         if (reacted) flag("waited_for_reaction", true);
         waited = false;
         break;
       }
-      await sleep(POLL * 2);
+      const needInputMs = Math.max(0, REACTION_WINDOW * 1000 - sinceInput);
+      const needQuietMs = reacted ? Math.max(0, REACTION_QUIET * 1000 - sinceLast) : 0;
+      const targetMs = Math.max(needInputMs, needQuietMs);
+      const waitFor = watch["busy"] || targetMs <= 0 ? POLL * 2 : Math.min(POLL * 2, Math.max(targetMs / 1000, 0.005));
+      await sleep(waitFor);
     }
     if (waited) flag("waited_for_reaction", true);
   } catch (error) {
@@ -590,9 +642,10 @@ async function finishGuarded(
   batch: BatchObserve | undefined,
   captureFrom: number | null,
   receipts: ReceiptWatch,
+  afterSettle?: () => Promise<boolean>,
 ): Promise<Report> {
   try {
-    return decorate(await raceDialog(page, () => finish(ctx, page, before, watch, navigations, batch, captureFrom), actionName(ctx)), page, watch, receipts);
+    return decorate(await raceDialog(page, () => finish(ctx, page, before, watch, navigations, batch, captureFrom, afterSettle), actionName(ctx)), page, watch, receipts);
   } catch (error) {
     const why = dialogAfterwards(error);
     if (why === null) throw error;
@@ -613,12 +666,16 @@ async function finish(
   navigations: number,
   batch: BatchObserve | undefined,
   captureFrom: number | null,
+  afterSettle?: () => Promise<boolean>,
 ): Promise<Report> {
   const state = ctx.state;
   let settledNow: boolean;
   try {
     const settling = clock();
     settledNow = await watch.settle(() => navigationBusy(page, navigations));
+    if (afterSettle !== undefined && (await afterSettle())) {
+      settledNow = await watch.settle(() => navigationBusy(page, navigations));
+    }
     spent("settle_ms", settling);
     if (captureFrom !== null) await observeHooks.capture(page, lineOf(watch, captureFrom));
   } finally {
@@ -651,7 +708,13 @@ async function finish(
   return report;
 }
 
-export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, react: Reaction | null = null): Promise<[T, Report | null]> {
+export async function observe<T>(
+  ctx: Ctx,
+  page: Page,
+  run: () => Promise<T>,
+  react: Reaction | null = null,
+  afterSettle?: () => Promise<boolean>,
+): Promise<[T, Report | null]> {
   const state = ctx.state;
   const batch = batches.get(state);
   if (batch?.pending && (batch.pending.page !== page || batch.pending.session !== page.session)) batch.flushed = await flushBatch(ctx, batch);
@@ -667,7 +730,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
       return value;
     };
     try {
-      return [await raceDialog(page, () => settled(page, work, Boolean(ctx.options["settle_only"])), actionName(ctx)), null];
+      return [await raceDialog(page, () => settled(page, work, Boolean(ctx.options["settle_only"]), afterSettle), actionName(ctx)), null];
     } catch (error) {
       const why = dialogAfterwards(error);
       const done = landed as { value: T } | null;
@@ -714,7 +777,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
   }
   if (batch !== undefined) batch.pending = null;
   try {
-    return [value, await finishGuarded(ctx, page, before, watch, navigations, batch, lineStart, receipts)];
+    return [value, await finishGuarded(ctx, page, before, watch, navigations, batch, lineStart, receipts, afterSettle)];
   } catch (error) {
     receipts.stop();
     if (error instanceof ConnectionLost) {
@@ -733,7 +796,7 @@ export async function observe<T>(ctx: Ctx, page: Page, run: () => Promise<T>, re
   }
 }
 
-export async function settled<T>(page: Page, run: () => Promise<T>, fast = false): Promise<T> {
+export async function settled<T>(page: Page, run: () => Promise<T>, fast = false, afterSettle?: () => Promise<boolean>): Promise<T> {
   const watch = new NetworkWatch(page);
   const navigations = page.navigations;
   try {
@@ -741,6 +804,9 @@ export async function settled<T>(page: Page, run: () => Promise<T>, fast = false
     const value = await run();
     const settling = clock();
     await watch.settle(() => navigationBusy(page, navigations), fast);
+    if (afterSettle !== undefined && (await afterSettle())) {
+      await watch.settle(() => navigationBusy(page, navigations), fast);
+    }
     spent("settle_ms", settling);
     await observeHooks.capture(page, watch);
     return value;

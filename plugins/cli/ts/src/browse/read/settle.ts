@@ -51,7 +51,10 @@ export async function settle(page: Page, deadline: number, earlier: ReadonlySet<
       last = seen;
       since = now;
     } else if (ready === "complete" && !busy && now - since >= SETTLE_QUIET) return;
-    await sleep(SETTLE_POLL);
+    const left = Math.max(deadline - now, 0);
+    if (left <= 0) return;
+    const waitFor = ready === "complete" && !busy ? Math.min(SETTLE_POLL, Math.max(SETTLE_QUIET - (now - since), 0.005)) : SETTLE_POLL;
+    await sleep(Math.min(waitFor, left));
   }
 }
 

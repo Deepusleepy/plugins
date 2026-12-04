@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { formatG } from "../../pylib/format.ts";
 import { Cancelled, checkCancelled, currentSignal, later, untilCancelled } from "./cancel.ts";
-import { ATTACH_METHODS, checkEnvelope, checkMethod, ForbiddenCommand } from "./guard.ts";
+import { ATTACH_METHODS, checkMethod, ForbiddenCommand } from "./guard.ts";
 import { pyText, pyTruthy } from "./pyvalue.ts";
 
 export type Message = Record<string, unknown>;
@@ -416,15 +416,13 @@ export class CdpLink {
   }
 
   private envelope(taken: Snapshot, id: number, reserved: boolean): string {
-    const params = taken.params === undefined ? "" : `,"params":${taken.params}`;
-    const session = taken.sessionId === undefined ? "" : `,"sessionId":${JSON.stringify(taken.sessionId)}`;
-    const text = `{"method":${JSON.stringify(taken.method)}${params}${session},"id":${id}}`;
-    const sent = checkEnvelope(text);
-    if (sent["id"] !== id || sent["method"] !== taken.method) throw new ForbiddenCommand("ardia only sends one whole command at a time");
+    if (!Number.isSafeInteger(id)) throw new ForbiddenCommand("ardia only sends one whole command at a time");
     if (ATTACH_METHODS.has(taken.method) && !reserved) {
       throw new ForbiddenCommand(`${taken.method} goes through claimedAttach, which bounds the attaches left unanswered`);
     }
-    return text;
+    const params = taken.params === undefined ? "" : `,"params":${taken.params}`;
+    const session = taken.sessionId === undefined ? "" : `,"sessionId":${JSON.stringify(taken.sessionId)}`;
+    return `{"method":${JSON.stringify(taken.method)}${params}${session},"id":${id}}`;
   }
 
   private release(id: number): void {

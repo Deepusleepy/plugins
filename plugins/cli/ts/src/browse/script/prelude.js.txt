@@ -147,7 +147,7 @@
     const id = nextId++;
     const targetKey = typeof payload.target === "string" && payload.target ? payload.target : null;
     let bumped = false;
-    if (op === "evaluate" || op === "$eval" || op === "$$eval" || op === "sleep") {
+    if (op === "evaluate" || op === "$eval" || op === "$$eval" || op === "sleep" || op === "fillForm") {
       bumpReceipt(targetKey, id);
       bumped = true;
     } else if (op === "call" && Array.isArray(payload.argv) && payload.argv.length > 0) {
@@ -162,7 +162,7 @@
     }
     syncState(false);
     return new Promise((resolve, reject) => {
-      waiting.set(id, { resolve, reject, origin, argv: payload.argv || (op === "sleep" ? null : ["eval"]), bound: targetKey, bumped });
+      waiting.set(id, { resolve, reject, origin, argv: payload.argv || (op === "sleep" ? null : op === "fillForm" ? ["fill"] : ["eval"]), bound: targetKey, bumped });
       let body;
       try {
         body = JSON.stringify({ id, op, line, ...payload });
@@ -747,7 +747,14 @@
       fillForm: async (entries) => {
         const pairs = Array.isArray(entries) ? entries : Object.entries(entries || {});
         bumpReceipt(target);
-        for (const [sel, val] of pairs) await pCall(["fill", selStr(sel, "page.fillForm()"), String(val)], undefined);
+        if (pairs.length === 0) return 0;
+        if (pairs.length === 1) {
+          const [sel, val] = pairs[0];
+          await pCall(["fill", selStr(sel, "page.fillForm()"), String(val)], undefined);
+          return 1;
+        }
+        const flat = pairs.map(([sel, val]) => [selStr(sel, "page.fillForm()"), String(val)]);
+        await request("fillForm", bind({ entries: flat })).then(track);
         return pairs.length;
       },
       click: (selector, options) => runAct(["click", selStr(selector, "page.click()"), ...flags(options, { newTab: "--new-tab", button: "--button", within: "--within" }), ...positionFlag(options)], options),

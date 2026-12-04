@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, constants as fsConstants, lstatSync, readFileSync, realpathSync, type Stats } from "node:fs";
+import path from "node:path";
 import { readPrivateJson, writePrivateJson } from "./paths.ts";
 import { constants } from "node:os";
 import { codeOf, errnoOf, join, uid } from "../paths.ts";
@@ -8,7 +9,7 @@ import { close, type Dir, O_CREAT, O_RDONLY, O_RDWR, openPrivate, openPrivateFil
 import { BrowseError, PythonCrash } from "./errors.ts";
 import { osCrash } from "../crash.ts";
 import { pythonOsError } from "../printable.ts";
-import { flock, socketInfoAt, strerror } from "../libc.ts";
+import { flock, libcLoaded, processBasicInfo, socketInfoAt, strerror } from "../libc.ts";
 
 export const DIR_NAME = "Browse";
 const { ELOOP, ENOTDIR, ENOENT } = constants.errno;
@@ -135,9 +136,30 @@ function procRows(): Map<number, ProcessRow> | null {
   return rows;
 }
 
+function nativeRows(): Map<number, ProcessRow> | null {
+  if (process.platform !== "darwin" || !libcLoaded()) return null;
+  const rows = new Map<number, ProcessRow>();
+  let pid = process.ppid;
+  for (let step = 0; step < MAX_WALK && pid > 1; step += 1) {
+    let basic: { ppid: number; started: string; name: string } | null;
+    try {
+      basic = processBasicInfo(pid);
+    } catch {
+      return null;
+    }
+    if (basic === null) return null;
+    rows.set(pid, { pid, ppid: basic.ppid, started: basic.started, name: basic.name });
+    if (basic.ppid === pid) break;
+    pid = basic.ppid;
+  }
+  return rows;
+}
+
 export function processRows(): Map<number, ProcessRow> {
   const fromProc = procRows();
   if (fromProc !== null) return fromProc;
+  const fromNative = nativeRows();
+  if (fromNative !== null) return fromNative;
   const done = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,lstart=,comm="], { encoding: "utf8", timeout: 5000, env: { ...process.env, LC_ALL: "C" } });
   return done.error === undefined && typeof done.stdout === "string" ? parsePs(done.stdout) : new Map();
 }
@@ -163,7 +185,7 @@ export function launcherOf(rows: ReadonlyMap<number, ProcessRow>, start: number)
   return null;
 }
 
-export function worktreeRoot(cwd: string): string {
+function gitWorktreeSlow(cwd: string): string {
   const done = spawnSync(process.platform === "darwin" ? "/usr/bin/git" : "git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 10_000 });
   const found = done.error === undefined && done.status === 0 && typeof done.stdout === "string" ? done.stdout.trim() : "";
   const base = found || cwd;
@@ -171,6 +193,82 @@ export function worktreeRoot(cwd: string): string {
     return realpathSync(base);
   } catch {
     return base;
+  }
+}
+
+const GIT_OVERRIDE_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"];
+const GIT_TRUTHY = /^(?:1|true|yes|on)$/iu;
+const GIT_CUSTOM_CFG = /^\s*(?:worktree\s*=|bare\s*=\s*(?!false\b|0\b|no\b|off\b))/imu;
+
+function isValidGitDir(gitDir: string): boolean {
+  if (!existsSync(join(gitDir, "HEAD"))) return false;
+  return existsSync(join(gitDir, "commondir")) || (existsSync(join(gitDir, "objects")) && existsSync(join(gitDir, "refs")));
+}
+
+function hasCustomGitConfig(gitDir: string): boolean {
+  const dirs = [gitDir];
+  const commonFile = join(gitDir, "commondir");
+  try {
+    if (existsSync(commonFile)) {
+      const rel = readFileSync(commonFile, "utf8").trim();
+      if (rel) dirs.push(path.resolve(gitDir, rel));
+    }
+  } catch {
+    return true;
+  }
+  for (const dir of dirs) {
+    const cfg = join(dir, "config");
+    try {
+      if (existsSync(cfg) && GIT_CUSTOM_CFG.test(readFileSync(cfg, "utf8"))) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function worktreeRoot(cwd: string): string {
+  if (GIT_OVERRIDE_ENV.some((name) => Boolean(process.env[name]))) return gitWorktreeSlow(cwd);
+  let real: string;
+  let startDev: number;
+  try {
+    real = realpathSync(cwd);
+    startDev = lstatSync(real).dev;
+  } catch {
+    return cwd;
+  }
+  if (real.split(path.sep).includes(".git")) return gitWorktreeSlow(cwd);
+  const crossFs = GIT_TRUTHY.test((process.env["GIT_DISCOVERY_ACROSS_FILESYSTEM"] ?? "").trim());
+  let dir = real;
+  for (;;) {
+    if (!crossFs) {
+      try {
+        if (lstatSync(dir).dev !== startDev) return real;
+      } catch {
+        return real;
+      }
+    }
+    const marker = join(dir, ".git");
+    try {
+      const info = lstatSync(marker);
+      if (info.isSymbolicLink()) return gitWorktreeSlow(cwd);
+      if (info.isDirectory()) {
+        if (isValidGitDir(marker)) {
+          if (hasCustomGitConfig(marker)) return gitWorktreeSlow(cwd);
+          return dir;
+        }
+      } else if (info.isFile()) {
+        const line = readFileSync(marker, "utf8").split(/\r?\n/u, 1)[0] ?? "";
+        if (!line.startsWith("gitdir:")) return gitWorktreeSlow(cwd);
+        const target = line.slice("gitdir:".length).trim();
+        const resolved = target !== "" ? path.resolve(dir, target) : "";
+        if (resolved !== "" && isValidGitDir(resolved) && !hasCustomGitConfig(resolved)) return dir;
+        return gitWorktreeSlow(cwd);
+      }
+    } catch {}
+    const parent = path.dirname(dir);
+    if (parent === dir) return real;
+    dir = parent;
   }
 }
 

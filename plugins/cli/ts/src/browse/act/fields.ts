@@ -2,7 +2,7 @@ import { formatG } from "../../pylib/format.ts";
 import { joinedWords, pyLen, reprText } from "../../pylib/str.ts";
 import { casefold } from "../../pylib/unicode.ts";
 import { sleep } from "../cdp/cancel.ts";
-import { BrowseError, CdpError, ConnectionLost } from "../daemon-errors.ts";
+import { BrowseError, CdpError, ConnectionLost, OutcomeUnknown } from "../daemon-errors.ts";
 import { FORMATS, normalize, SET_DIRECTLY, SET_VALUE } from "../fields.ts";
 import { inputOf } from "../input/input.ts";
 import {
@@ -14,7 +14,9 @@ import {
   ACTIONS_CELL_OF,
   ACTIONS_CELL_REVEAL,
   ACTIONS_CELL_START,
+  ACTIONS_FOCUSED_FIELD,
   ACTIONS_HOLDS_TEXT,
+  ACTIONS_INPUT_WATCH,
   ACTIONS_REPLACEMENT,
   ACTIONS_SETTLED_FRAMES,
 } from "../js/index.ts";
@@ -22,11 +24,11 @@ import { add, flag } from "../metrics.ts";
 import { Element, type Page } from "../state/page.ts";
 import { nativeText } from "../state/tabtools.ts";
 import { monotonic } from "../state/wait.ts";
-import { asRecord, expectInput, poll, POLL, pollTimes, textInserted } from "./common.ts";
+import { asRecord, type Counts, expectInput, poll, POLL, pollTimes, type Postcondition, textInserted } from "./common.ts";
 import { checkedFrom, CHECK_STATE, HOLDS_FOCUS, matchOptions, OPTION_ROWS, type OptionRow, OVERLAY_INPUT, splitFinal } from "./choices.ts";
-import { latchSecret, type Readback, readBack, secretField } from "./readback.ts";
+import { latchSecret, type Readback, readBack, SECRET_PROBE, secretField } from "./readback.ts";
 import { click, scrollIntoView, targetPoint, waitEnabled } from "./pointer.ts";
-import { masked } from "../state/secrets.ts";
+import { isSecret, markSecret, masked } from "../state/secrets.ts";
 
 export const SUGGESTION_TIMEOUT = 4.0;
 export const SUGGESTION_HINT_WAIT = 1.2;
@@ -194,6 +196,232 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
   return [retargeted, null, text ? await readBack(page, element, text, secret) : null];
 }
 
+const BATCH_POST_FOCUS = `(el, initialText) => {
+  if (!el || !el.isConnected) return { connected: false };
+  let overlay = false;
+  try { overlay = Boolean((${OVERLAY_INPUT})(el)); } catch {}
+  if (overlay) return { connected: true, overlay: true };
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  let secret = false;
+  try { secret = Boolean((${SECRET_PROBE})(el)); } catch {}
+  const hasValue = Boolean(el.value);
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (!hasValue && initialText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(initialText, false)); } catch {}
+  }
+  return { connected: true, overlay: false, holdsFocus, secret, hasValue, counts, textReady };
+}`;
+
+const BATCH_AFTER_CLEAR = `(el, initialText) => {
+  const held = (${ACTIONS_HOLDS_TEXT})(el);
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (!held.text && initialText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(initialText, false)); } catch {}
+  }
+  return { held, holdsFocus, counts, textReady };
+}`;
+
+const BATCH_BEFORE_FINAL = `(el, lastText) => {
+  let holdsFocus = false;
+  try { holdsFocus = Boolean((${HOLDS_FOCUS})(el)); } catch {}
+  const counts = (${ACTIONS_INPUT_WATCH})();
+  let textReady = false;
+  if (holdsFocus && lastText) {
+    try { textReady = Boolean((${ACTIONS_FOCUSED_FIELD})(lastText, false)); } catch {}
+  }
+  return { holdsFocus, counts, textReady };
+}`;
+
+function primedTextInserted(page: Page, frame: string | null, text: string, ready: boolean): Postcondition {
+  return {
+    prepare: async () => {},
+    landed: async () => {
+      if (!ready) return false;
+      try {
+        return Boolean(await page.call(ACTIONS_FOCUSED_FIELD, [text, true], { frame, read: true }));
+      } catch (error) {
+        if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return false;
+        throw error;
+      }
+    },
+  };
+}
+
+function throwMovedFocus(element: Element, typed: string): never {
+  flag("fill_focus_moved", true);
+  if (!typed) {
+    throw new BrowseError(
+      `Focus moved off ${element.label} before any text was sent, so nothing was typed (it would have landed in another field). ` +
+        "Snapshot to see where focus went, then fill it again",
+      { sent: 0 },
+      "focus_moved",
+    );
+  }
+  throw new BrowseError(
+    `Focus had moved off ${element.label} by the last keystroke, so that keystroke wasn't sent (it would have landed in another field). ` +
+      `The text before it was sent while ${element.label} held focus, but focus may have moved while it went in, so check what ` +
+      `${element.label} holds (get value) and where focus went (snapshot) before going on`,
+    { sent: Array.from(typed).length },
+    "focus_moved",
+  );
+}
+
+function plainBatchField(facts: Record<string, unknown>, humanize: boolean): boolean {
+  if (humanize || facts["disabled"] || !facts["editable"]) return false;
+  if (facts["tag"] === "textarea") return true;
+  return facts["tag"] === "input" && INSERTED_INPUT_TYPES.has(String(facts["type"] || "text"));
+}
+
+export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>): Promise<boolean> {
+  if (!plainBatchField(known, humanize)) {
+    const [retargeted] = await fill(page, given, text, humanize, null, known);
+    return retargeted;
+  }
+  const loader = page.loader(given.frame);
+  await focusField(page, given, known, false, true);
+  let visibleChecked = false;
+  if (text) {
+    await page.requireVisible();
+    visibleChecked = true;
+  }
+  const split = text ? splitFinal(text) : null;
+  const firstChunk = !text ? "" : split === null ? text : split[0] || split[1];
+  let probe: Record<string, unknown>;
+  try {
+    probe = asRecord(await page.call(BATCH_POST_FOCUS, [given, firstChunk], { frame: given.frame }));
+  } catch (error) {
+    if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
+    const [retargeted] = await fill(page, given, text, false, null, known);
+    return retargeted;
+  }
+  if (!probe["connected"] || probe["overlay"]) {
+    let element = given;
+    let replaced = false;
+    let facts = known;
+    let secret = secretField(facts);
+    if (!probe["connected"]) [element, replaced] = await settleFocus(page, element, loader);
+    const followed = await overlayInput(page, element);
+    if (followed !== null) {
+      flag("fill_followed_focus", true);
+      element = followed;
+      replaced = true;
+      facts = await info(page, element);
+      secret ||= secretField(facts);
+    }
+    secret = await latchSecret(page, element, secret);
+    await clearField(page, element, false);
+    if (text && insertsAtOnce(facts, false, null)) await insertThenFinalKey(page, element, text);
+    else if (text) await typeInto(page, element, text, false, null);
+    if (text) await readBack(page, element, text, secret);
+    return replaced;
+  }
+  const secret = secretField(known) || probe["secret"] === true || isSecret(page.state, page, given.frame, loader, given.backendId);
+  if (secret) markSecret(page.state, page, given.frame, loader, given.backendId);
+  const needsFocus = Boolean(probe["hasValue"]) || Boolean(text);
+  if (needsFocus && !visibleChecked) {
+    await page.requireVisible();
+    visibleChecked = true;
+    await refuseMovedFocus(page, given, "");
+  } else if (needsFocus && probe["holdsFocus"] !== true) {
+    throwMovedFocus(given, "");
+  }
+  let primed = asRecord(probe["counts"]) as Counts;
+  let textReady = probe["textReady"] === true;
+  const input = inputOf(page);
+  const frame = given.frame || page.mainFrame;
+  if (probe["hasValue"]) {
+    await expectInput(
+      page,
+      given.frame,
+      () => input.gesture("clear", () => input.pressCombo("Meta+a", false, false, false, false), { allowHidden: true }),
+      { keydown: 2 },
+      "Select all",
+      given,
+      primed,
+    );
+    await expectInput(
+      page,
+      given.frame,
+      () =>
+        input.gesture("clear", async () => {
+          await refuseMovedFocus(page, given, "");
+          await input.pressCombo("Backspace", false, false, false, false);
+        }),
+      { keydown: 1 },
+      "Backspace",
+      given,
+    );
+    if (text) await page.requireVisible();
+    const afterClear = asRecord(await page.call(BATCH_AFTER_CLEAR, [given, firstChunk], { frame: given.frame }));
+    const held = asRecord(afterClear["held"]);
+    if (held["text"]) throw new BrowseError(`Couldn't clear ${given.label}; it still holds text`);
+    if (held["chrome"]) flag("fill_cleared_beside_chrome", true);
+    if (text && afterClear["holdsFocus"] !== true) throwMovedFocus(given, "");
+    primed = asRecord(afterClear["counts"]) as Counts;
+    textReady = afterClear["textReady"] === true;
+  }
+  if (!text) return false;
+  if (split === null) {
+    flag("fill_inserted_text", true);
+    await expectInput(
+      page,
+      given.frame,
+      () => input.gesture("fill", () => page.send("Input.insertText", { text }, { inputEvent: true }), { allowHidden: true }),
+      { "beforeinput|input": 1 },
+      "The text insert",
+      given,
+      primed,
+      primedTextInserted(page, frame, text, textReady),
+    );
+    await readBack(page, given, text, secret);
+    return false;
+  }
+  const [head, last] = split;
+  const keyboard = input.keyboard();
+  if (head) {
+    flag("fill_inserted_text", true);
+    await expectInput(
+      page,
+      given.frame,
+      () => input.gesture("fill", () => page.send("Input.insertText", { text: head }, { inputEvent: true }), { allowHidden: true }),
+      { "beforeinput|input": 1 },
+      "The text insert",
+      given,
+      primed,
+      primedTextInserted(page, frame, head, textReady),
+    );
+    await page.requireVisible();
+    let beforeFinal: Record<string, unknown>;
+    try {
+      beforeFinal = asRecord(await page.call(BATCH_BEFORE_FINAL, [given, last], { frame: given.frame }));
+    } catch (error) {
+      if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
+      throw new BrowseError(`Couldn't watch this frame for input, so the last keystroke wasn't sent (${error.message})`, null, "input_unconfirmable");
+    }
+    if (beforeFinal["holdsFocus"] !== true) throwMovedFocus(given, head);
+    primed = asRecord(beforeFinal["counts"]) as Counts;
+    textReady = beforeFinal["textReady"] === true;
+  }
+  flag("fill_final_key", true);
+  await expectInput(
+    page,
+    given.frame,
+    () => input.gesture("fill", () => keyboard.typeText(last, false, false), { allowHidden: true }),
+    { keydown: 1, keyup: 1 },
+    "The last keystroke",
+    given,
+    primed,
+    primedTextInserted(page, frame, last, textReady),
+  );
+  await readBack(page, given, text, secret);
+  return false;
+}
+
 export function insertsAtOnce(facts: Record<string, unknown>, humanize: boolean, guard: Guard): boolean {
   if (humanize || guard !== null) return false;
   if (facts["tag"] === "input") return INSERTED_INPUT_TYPES.has(String(facts["type"] || "text"));
@@ -330,22 +558,7 @@ export async function refuseMovedFocus(page: Page, element: Element, typed: stri
     held = false;
   }
   if (held === true) return;
-  flag("fill_focus_moved", true);
-  if (!typed) {
-    throw new BrowseError(
-      `Focus moved off ${element.label} before any text was sent, so nothing was typed (it would have landed in another field). ` +
-        "Snapshot to see where focus went, then fill it again",
-      { sent: 0 },
-      "focus_moved",
-    );
-  }
-  throw new BrowseError(
-    `Focus had moved off ${element.label} by the last keystroke, so that keystroke wasn't sent (it would have landed in another field). ` +
-      `The text before it was sent while ${element.label} held focus, but focus may have moved while it went in, so check what ` +
-      `${element.label} holds (get value) and where focus went (snapshot) before going on`,
-    { sent: Array.from(typed).length },
-    "focus_moved",
-  );
+  throwMovedFocus(element, typed);
 }
 
 export async function insertThenFinalKey(page: Page, element: Element, text: string): Promise<void> {

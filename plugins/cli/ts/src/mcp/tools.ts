@@ -19,7 +19,7 @@ export type DisplayRef = { path: string; scale: number | null; dpr: number | nul
 
 export const MAX_DISPLAY_IMAGES = 4;
 
-export type DaemonAnswer = { exit: number; out: string; err: string; code: string | null; display?: DisplayRef[] };
+export type DaemonAnswer = { exit: number; out: string; err: string; code: string | null; display?: DisplayRef[]; activeTab?: TabInfo | null };
 
 export interface Daemon {
   run(request: DaemonRequest, signal?: AbortSignal, quickMs?: number): Promise<DaemonAnswer>;

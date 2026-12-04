@@ -192,7 +192,7 @@ export class McpServer {
       return { content: [{ type: "text", text }], isError: true };
     }
     const content: ToolContent[] = [];
-    const header = signal.aborted ? null : await this.tabChange(nonce, signal);
+    const header = signal.aborted ? null : await this.tabChange(nonce, signal, answer);
     const text = answerText(answer, nonce);
     content.push({ type: "text", text: neutralizeDisplayTags(header === null ? text : `${header}\n${text}`) });
     if (screenshot && answer.exit === 0) {
@@ -233,9 +233,8 @@ export class McpServer {
     }
   }
 
-  private async tabChange(nonce: string, signal: AbortSignal): Promise<string | null> {
-    const probe = await this.probeTabs(signal);
-    const active = probe?.active ?? null;
+  private async tabChange(nonce: string, signal: AbortSignal, answer: DaemonAnswer): Promise<string | null> {
+    const active = answer.activeTab !== undefined ? answer.activeTab : ((await this.probeTabs(signal))?.active ?? null);
     if (active === null) return null;
     const seen = `${active.id}\0${active.url}\0${active.title}`;
     if (seen === this.seenTab) return null;

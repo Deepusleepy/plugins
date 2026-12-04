@@ -229,15 +229,23 @@ export class Page {
   async enablePage(): Promise<void> {
     const pending = this.attaching;
     this.needsEnable = true;
-    await this.send("Page.enable");
-    await this.send("Page.setLifecycleEventsEnabled", { enabled: true });
-    await oopif.autoAttach(this, this.session);
+    const setup = await Promise.allSettled([
+      this.send("Page.enable"),
+      this.send("Page.setLifecycleEventsEnabled", { enabled: true }),
+      oopif.autoAttach(this, this.session),
+    ]);
+    for (const outcome of setup) if (outcome.status === "rejected") throw outcome.reason;
     await this.refreshFrames();
     if (pending !== null) this.publish(pending);
-    if (this.runtimeOn) await this.enableRuntime(true);
-    if (this.networkOn) await this.enableNetwork(true);
+    const extras: Promise<unknown>[] = [];
+    if (this.runtimeOn) extras.push(this.enableRuntime(true));
+    if (this.networkOn) extras.push(this.enableNetwork(true));
+    if (this.awake || this.state.opened.has(this.targetId)) extras.push(this.keepAwake());
+    if (extras.length > 0) {
+      const done = await Promise.allSettled(extras);
+      for (const outcome of done) if (outcome.status === "rejected") throw outcome.reason;
+    }
     if (this.needsRestore) await this.restoreSetup();
-    if (this.awake || this.state.opened.has(this.targetId)) await this.keepAwake();
     let viewport: Viewport = null;
     try {
       const css = record((await this.send("Page.getLayoutMetrics"))["cssVisualViewport"]);

@@ -197,27 +197,65 @@ export const MAX_FRAME_DEPTH = 8;
 
 export type Stitched = { oopifs: number; frames: number };
 
+async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failure: { error: unknown } | null = null;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length && failure === null) {
+      const index = next++;
+      try {
+        results[index] = await work(items[index]!);
+      } catch (error) {
+        if (failure === null) failure = { error };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  if (failure !== null) throw (failure as { error: unknown }).error;
+  return results;
+}
+
 export async function stitchFrames(page: Page, nodes: Node[], frame: string, prober: Prober | null = null): Promise<Stitched> {
-  const queue: [Node, number][] = [...walk(nodes)].map((node) => [node, 0]);
+  let frontier: Node[] = [...walk(nodes)].filter((node) => (node.role === "Iframe" || node.role === "iframe") && node.backend !== null);
   const seen = new Set<string>([frame]);
   let crossings = 0;
   let stitched = 0;
-  for (let index = 0; index < queue.length; index += 1) {
-    const [node, depth] = queue[index] as [Node, number];
-    if ((node.role !== "Iframe" && node.role !== "iframe") || node.backend === null || depth >= MAX_FRAME_DEPTH) continue;
-    try {
-      const described = await page.send("DOM.describeNode", { backendNodeId: node.backend }, { session: page.sessionFor(node.frame) });
-      const child = record(described["node"])["frameId"];
-      if (typeof child !== "string" || !child || !page.frames.has(child) || seen.has(child)) continue;
-      seen.add(child);
-      const hidden = prober === null ? null : ((await prober.frame(child)).extras.get(child)?.hidden ?? null);
-      node.children = await frameNodes(page, child, null, hidden);
+  for (let depth = 0; depth < MAX_FRAME_DEPTH && frontier.length > 0; depth += 1) {
+    const described = await mapLimited(frontier, 16, async (node) => {
+      try {
+        const info = await page.send("DOM.describeNode", { backendNodeId: node.backend }, { session: page.sessionFor(node.frame) });
+        return { node, child: record(info["node"])["frameId"] };
+      } catch (error) {
+        if (!quiet(error)) throw error;
+        return { node, child: null };
+      }
+    });
+    const targets: { node: Node; child: string; ok: boolean }[] = [];
+    for (const item of described) {
+      if (typeof item.child !== "string" || !item.child || !page.frames.has(item.child) || seen.has(item.child)) continue;
+      seen.add(item.child);
+      targets.push({ node: item.node, child: item.child, ok: false });
+    }
+    const nextFrontier: Node[] = [];
+    await mapLimited(targets, 16, async (target) => {
+      try {
+        const hidden = prober === null ? null : ((await prober.frame(target.child)).extras.get(target.child)?.hidden ?? null);
+        target.node.children = await frameNodes(page, target.child, null, hidden);
+        target.ok = true;
+      } catch (error) {
+        if (!quiet(error)) throw error;
+      }
+    });
+    for (const { node, child, ok } of targets) {
+      if (!ok) continue;
       stitched += 1;
       if (isOopif(page, child)) crossings += 1;
-      for (const inner of walk(node.children)) queue.push([inner, depth + 1]);
-    } catch (error) {
-      if (!quiet(error)) throw error;
+      for (const inner of walk(node.children)) {
+        if ((inner.role === "Iframe" || inner.role === "iframe") && inner.backend !== null) nextFrontier.push(inner);
+      }
     }
+    frontier = nextFrontier;
   }
   if (crossings > 0) flag("snapshot_oopif_frames", true);
   if (stitched > 0) {
@@ -314,7 +352,11 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
   const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
   const clickable = new Map<string, Map<number, string[]>>();
-  if (cursor) for (const used of framesUsed) clickable.set(used, await clickableMap(page, used));
+  const unclickable = new Map<string, Set<number>>();
+  const clickResults = cursor ? framesUsed.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
+  const boxlessResults = framesUsed.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
+  const probes = await Promise.allSettled([...clickResults, ...boxlessResults]);
+  for (const outcome of probes) if (outcome.status === "rejected") throw outcome.reason;
   if (cursor && prober !== null) {
     for (const probed of prober.probed.values()) {
       for (const [used, extras] of (await probed).extras) {
@@ -324,23 +366,30 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       }
     }
   }
-  const unclickable = new Map<string, Set<number>>();
-  for (const used of framesUsed) unclickable.set(used, await boxless(page, used));
   sameDocuments(page, loaders);
   const mainHints = page.mainFrame === null ? undefined : clickable.get(page.mainFrame);
   const mainTitle = mainHints === undefined ? undefined : frameTitles.get(mainHints);
+  const unnamedClickables: Node[] = [];
   for (const node of walk(nodes)) {
     const hints = node.backend === null ? undefined : clickable.get(node.frame as string)?.get(node.backend);
     if (hints && hints.length && !INTERACTIVE.has(node.role)) {
       node.hints = hints;
-      if (!node.name) {
+      if (!node.name) unnamedClickables.push(node);
+    }
+  }
+  if (unnamedClickables.length > 0) {
+    await mapLimited(unnamedClickables, 16, async (node) => {
+      try {
         const element = await page.resolveBackend(node.backend as number, node.frame as string, "clickable");
         if (element !== null) {
           const text = await page.call(INNER_TEXT, [element], { frame: node.frame });
           node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
         }
+      } catch (error) {
+        if (!quiet(error)) throw error;
       }
-    }
+    });
+    checkCancelled();
   }
   sameDocuments(page, loaders);
   await fieldValues(page, nodes);

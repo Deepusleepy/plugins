@@ -7,7 +7,7 @@ import { type Instance, nonceOf, type Registry } from "./registry.ts";
 
 export const CLOSE_TIMEOUT = 3.0;
 export const GONE_WAIT = 2.0;
-export const GONE_POLL = 0.05;
+export const GONE_POLL = 0.025;
 export const RETRY_FIRST = 1.0;
 export const RETRY_MAX = 30.0;
 export const DRAIN_BUDGET = 3.0;
@@ -273,7 +273,62 @@ export async function closeOne(state: TempTabState, targetId: string): Promise<v
   state.forgetTarget(targetId);
 }
 
+async function goneBatch(state: TempTabState, targetIds: readonly string[]): Promise<Set<string>> {
+  const closed = new Set<string>();
+  const remaining = new Set(targetIds);
+  const deadline = performance.now() / 1000 + GONE_WAIT;
+  while (remaining.size > 0) {
+    const present = await presentTargets(state);
+    if (present === null) return closed;
+    for (const id of [...remaining]) {
+      if (!present.has(id)) {
+        closed.add(id);
+        remaining.delete(id);
+      }
+    }
+    if (remaining.size === 0 || performance.now() / 1000 >= deadline) return closed;
+    await sleep(GONE_POLL);
+  }
+  return closed;
+}
+
 export async function closeAll(state: TempTabState, owned: string[], cancellable = false): Promise<void> {
+  if (!cancellable && owned.length > 1) {
+    const registry = state.registry;
+    const batch = [...owned];
+    const reserved: { targetId: string; app: string | undefined }[] = [];
+    for (const targetId of batch) {
+      const app = state.appTabOf?.(targetId);
+      if (registry.reserveClose(state.instance, targetId)) reserved.push({ targetId, app });
+    }
+    const closed = new Set<string>();
+    try {
+      if (state.connected && reserved.length > 0) {
+        const sends = await Promise.allSettled(
+          reserved.map(({ targetId }) => (state.browser as Browser).send("Target.closeTarget", { targetId }, { timeout: CLOSE_TIMEOUT })),
+        );
+        for (const outcome of sends) if (outcome.status === "rejected" && outcome.reason instanceof Cancelled) throw outcome.reason;
+        if (state.connected) {
+          for (const id of await goneBatch(state, reserved.map((r) => r.targetId))) closed.add(id);
+        }
+      }
+    } finally {
+      for (const { targetId, app } of reserved) {
+        if (closed.has(targetId)) {
+          registry.finishClose(state.instance, targetId);
+          state.dropRecorded?.(app);
+        } else {
+          registry.releaseClose(state.instance, targetId);
+        }
+      }
+    }
+    for (const targetId of batch) {
+      state.forgetTarget(targetId);
+      const at = owned.indexOf(targetId);
+      if (at >= 0) owned.splice(at, 1);
+    }
+    return;
+  }
   for (const targetId of [...owned]) {
     if (cancellable && currentSignal()?.aborted) return;
     await closeOne(state, targetId);

@@ -83,6 +83,25 @@ function num(value: unknown): number {
   return Number(value) || 0;
 }
 
+async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failure: { error: unknown } | null = null;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length && failure === null) {
+      const index = next++;
+      try {
+        results[index] = await work(items[index]!);
+      } catch (error) {
+        if (failure === null) failure = { error };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  if (failure !== null) throw (failure as { error: unknown }).error;
+  return results;
+}
+
 async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region | null = null): Promise<[Annotation[], Viewport]> {
   await take(ctx.state, page, { interactive: true });
   const rows: Annotation[] = [];
@@ -98,18 +117,23 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
     region = [-scrollX, -scrollY, (num(content["width"]) || width) - scrollX, (num(content["height"]) || height) - scrollY];
   }
   if (within !== null) region = [within.x, within.y, within.x + within.width, within.y + within.height];
-  for (const ref of ctx.state.snapshotRefs()) {
-    let quads: unknown[] = [];
+  const refs = ctx.state.snapshotRefs();
+  const quadLists = await mapLimited(refs, 16, async (ref) => {
     try {
       const found = (await page.send("DOM.getContentQuads", { backendNodeId: ref.backend }))["quads"];
-      quads = Array.isArray(found) ? found : [];
+      return Array.isArray(found) ? found : [];
     } catch (error) {
       if (!quiet(error)) throw error;
+      return [];
     }
+  });
+  for (let index = 0; index < refs.length; index += 1) {
+    const ref = refs[index]!;
+    const quads = quadLists[index]!;
     if (quads.length === 0) continue;
     const quad = (quads[0] as number[]).map(Number);
-    const xs = quad.filter((_, index) => index % 2 === 0);
-    const ys = quad.filter((_, index) => index % 2 === 1);
+    const xs = quad.filter((_, idx) => idx % 2 === 0);
+    const ys = quad.filter((_, idx) => idx % 2 === 1);
     const box = {
       x: roundHalfEven(Math.min(...xs)),
       y: roundHalfEven(Math.min(...ys)),
@@ -143,7 +167,16 @@ function viewKey(page: Page, selector: string | null, full: boolean, fmt: string
 type Layout = { viewport: { width: number; height: number }; scrollX: number; scrollY: number; dpr: number; content: { width: number; height: number } };
 
 async function layoutOf(page: Page): Promise<Layout> {
-  const metrics = await page.send("Page.getLayoutMetrics");
+  const [metrics, reported] = await Promise.all([
+    page.send("Page.getLayoutMetrics"),
+    page
+      .call("() => window.devicePixelRatio", [], { frame: page.mainFrame, read: true })
+      .then((value) => num(value))
+      .catch((error: unknown) => {
+        if (!quiet(error)) throw error;
+        return 0;
+      }),
+  ]);
   const css = record(metrics["cssVisualViewport"]);
   const device = record(metrics["visualViewport"]);
   const content = record(metrics["cssContentSize"] || metrics["contentSize"]);
@@ -151,12 +184,6 @@ async function layoutOf(page: Page): Promise<Layout> {
   const height = num(css["clientHeight"]);
   const deviceWidth = num(device["clientWidth"]);
   const measured = width > 0 && deviceWidth > 0 ? deviceWidth / width : 1;
-  let reported = 0;
-  try {
-    reported = num(await page.call("() => window.devicePixelRatio", [], { frame: page.mainFrame, read: true }));
-  } catch (error) {
-    if (!quiet(error)) throw error;
-  }
   const dpr = reported >= 0.5 && reported <= 8 ? reported : measured >= 0.5 && measured <= 8 ? measured : 1;
   return {
     viewport: { width, height },
@@ -253,8 +280,16 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   let rows: Annotation[] | null = null;
   let viewport: Viewport = {};
-  if (annotate) [rows, viewport] = await annotations(ctx, page, full);
-  let data = await capturePng(page, full, clip, fmt, quality);
+  let data: Uint8Array;
+  if (annotate && !full && clip === null) {
+    const [[foundRows, foundViewport], captured] = await Promise.all([annotations(ctx, page, full), capturePng(page, full, clip, fmt, quality)]);
+    rows = foundRows;
+    viewport = foundViewport;
+    data = captured;
+  } else {
+    if (annotate) [rows, viewport] = await annotations(ctx, page, full);
+    data = await capturePng(page, full, clip, fmt, quality);
+  }
   if (rows !== null) {
     let offset: [number, number] | null = null;
     if (full) {
@@ -318,8 +353,18 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
   const scaleForClip = clipScale(want.scale, layout.dpr);
   const clip: Clip = { x: pyFloat(area.x + layout.scrollX), y: pyFloat(area.y + layout.scrollY), width: area.width, height: area.height, scale: scaleForClip };
   let rows: Annotation[] | null = null;
-  if (want.marks || want.annotate) [rows] = await annotations(ctx, page, want.full, want.full ? null : area);
-  let data = want.full ? await capturePng(page, true, null, want.fmt, want.quality, scaleForClip) : await capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
+  const captureShot = () =>
+    want.full ? capturePng(page, true, null, want.fmt, want.quality, scaleForClip) : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
+  let data: Uint8Array;
+  const plainViewport = !want.full && want.region === null && want.selector === null;
+  if ((want.marks || want.annotate) && plainViewport) {
+    const [[foundRows], captured] = await Promise.all([annotations(ctx, page, want.full, want.full ? null : area), captureShot()]);
+    rows = foundRows;
+    data = captured;
+  } else {
+    if (want.marks || want.annotate) [rows] = await annotations(ctx, page, want.full, want.full ? null : area);
+    data = await captureShot();
+  }
   const frame: CoordinateFrame = frameOf(layout.viewport, area, imageSize(data), layout.dpr);
   let marked: Mark[] | null = null;
   if (rows !== null) {
