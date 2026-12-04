@@ -328,8 +328,22 @@ bool derive_auto_session(const char *cwd, char out[32]) {
   char wt[PATH_MAX];
   if (!compute_worktree_root(cwd, wt)) return false;
 
+  static const char *const SALT_ENVS[] = {
+    "CODEX_THREAD_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "PASEO_AGENT_ID",
+    "TMUX_PANE",
+    "ZELLIJ_PANE_ID",
+    "WEZTERM_PANE",
+    "KITTY_WINDOW_ID",
+    "ITERM_SESSION_ID",
+    "TERM_SESSION_ID",
+    "WT_SESSION",
+  };
+  char salt[256] = {0};
   const char *raw_salt = getenv("ARDIA_AGENT_ID");
-  char salt[201] = {0};
   if (raw_salt != NULL) {
     if (!is_ascii_only(raw_salt)) return false;
     while (*raw_salt == ' ' || *raw_salt == '\t' || *raw_salt == '\n' || *raw_salt == '\r' || *raw_salt == '\v' || *raw_salt == '\f') raw_salt++;
@@ -338,6 +352,20 @@ bool derive_auto_session(const char *cwd, char out[32]) {
     if (slen > 200) slen = 200;
     memcpy(salt, raw_salt, slen);
     salt[slen] = '\0';
+  }
+  if (salt[0] == '\0') {
+    for (size_t i = 0; i < sizeof(SALT_ENVS) / sizeof(SALT_ENVS[0]); i++) {
+      const char *val = getenv(SALT_ENVS[i]);
+      if (val == NULL) continue;
+      if (!is_ascii_only(val)) return false;
+      while (*val == ' ' || *val == '\t' || *val == '\n' || *val == '\r' || *val == '\v' || *val == '\f') val++;
+      size_t vlen = strlen(val);
+      while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t' || val[vlen - 1] == '\n' || val[vlen - 1] == '\r' || val[vlen - 1] == '\v' || val[vlen - 1] == '\f')) vlen--;
+      if (vlen == 0) continue;
+      if (vlen > 200) vlen = 200;
+      snprintf(salt, sizeof(salt), "%s=%.*s", SALT_ENVS[i], (int)vlen, val);
+      break;
+    }
   }
 
   Buf seed;

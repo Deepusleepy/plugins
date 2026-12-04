@@ -196,7 +196,9 @@ int main(int argc, char **argv) {
   char cwd[PATH_MAX];
   if (getcwd(cwd, sizeof(cwd)) == NULL || !is_valid_utf8_cstr(cwd)) fallback_exec(core_path, argv);
 
-  const char *explicit_session = (f.v_session && f.v_session[0]) ? f.v_session : env_nonempty("AGENT_BROWSER_SESSION");
+  const char *env_sess = env_nonempty("ARDIA_SESSION");
+  if (env_sess == NULL) env_sess = env_nonempty("AGENT_BROWSER_SESSION");
+  const char *explicit_session = (f.v_session && f.v_session[0]) ? f.v_session : env_sess;
   char session_buf[68];
   bool is_auto = false;
   if (explicit_session != NULL) {
