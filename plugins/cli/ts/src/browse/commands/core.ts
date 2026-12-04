@@ -19,7 +19,7 @@ import { register } from "./index.ts";
 import { OPEN_FLAGS, openTarget, refuseOnBorrowed, tracksBorrowedNav } from "./borrowed.ts";
 import { cmdRead } from "./read-page.ts";
 import { type Flags, need, normalizeUrl, type Parsed, parse } from "./parse.ts";
-import { applyOpenOptions, takeOpenOptions } from "./setup.ts";
+import { applyOpenOptions, effectiveMediaFeatures, setInstantMotion, setLeanMode, takeOpenOptions } from "./setup.ts";
 
 const DROPPED_CONNECTION = /ERR_(EMPTY_RESPONSE|CONNECTION_(RESET|CLOSED|REFUSED|TIMED_OUT)|TIMED_OUT|HTTP2_PROTOCOL_ERROR|SSL_PROTOCOL_ERROR|QUIC_PROTOCOL_ERROR)/u;
 const FAILED_HOSTS_KEPT = 50;
@@ -161,13 +161,27 @@ export function navigationUnchecked(url: string): string {
   return `Ardia detached the tab before it answered Page.navigate for ${url}, and the tab couldn't be checked afterwards to see whether the page loaded`;
 }
 
-export async function startNavigation(page: Page, url: string, timeout: number): Promise<Record<string, unknown>> {
+export async function startNavigation(page: Page, url: string, timeout: number, beforeNavigate?: () => Promise<void>): Promise<Record<string, unknown>> {
+  const navDeadline = monotonic() + timeout;
   for (let resent = false; ; resent = true) {
     await page.state.reattach(page, url);
     const session = page.session;
+    if (beforeNavigate !== undefined) {
+      try {
+        await beforeNavigate();
+      } catch (error) {
+        if (sessionGone(error)) {
+          if (session !== null) page.endSession(session);
+          if (!resent) continue;
+          throw detachedError(url);
+        }
+        throw error;
+      }
+    }
     const seen = page.loader(page.mainFrame);
     try {
-      const result = await page.send("Page.navigate", { url }, { timeout });
+      const remaining = Math.max(0.05, navDeadline - monotonic());
+      const result = await page.send("Page.navigate", { url }, { timeout: remaining });
       page.navigationsSent += 1;
       return result;
     } catch (error) {
@@ -347,9 +361,25 @@ export async function leaveOffscreen(ctx: Ctx, page: Page): Promise<Page> {
   if (label) state.labels.delete(label);
   const made: string[] = [];
   const pinned = state.pinnedTarget;
+  const hadLean = page.overrides.has("Ardia.setLeanMode") || page.overrides.has("Network.setBlockedURLs");
+  const hadInstantMotion = page.overrides.has("Animation.setPlaybackRate");
+  const priorUserMedia = page.userMediaFeatures ? page.userMediaFeatures.map((item) => ({ ...item })) : null;
   let fresh: Page;
   try {
     fresh = await newTab(ctx, null, label, false, false, (late) => temptabs.mustClose(state, late, true), (created) => made.push(created));
+    if (hadLean && !fresh.overrides.has("Ardia.setLeanMode") && !fresh.overrides.has("Network.setBlockedURLs")) {
+      await setLeanMode(state, fresh, true);
+    }
+    if (priorUserMedia !== null) {
+      fresh.userMediaFeatures = priorUserMedia;
+      const merged = effectiveMediaFeatures(fresh, hadInstantMotion || fresh.overrides.has("Animation.setPlaybackRate")) as Record<string, string>[];
+      await fresh.send("Emulation.setEmulatedMedia", { features: merged });
+      fresh.overrides.set("Emulation.setEmulatedMedia", { features: merged });
+      state.leases.add("emulation");
+    }
+    if (hadInstantMotion && !fresh.overrides.has("Animation.setPlaybackRate")) {
+      await setInstantMotion(state, fresh, true);
+    }
     if (url) await navigate(ctx, fresh, normalizeUrl(url));
   } catch (error) {
     try {
@@ -456,11 +486,19 @@ function knownTitle(state: Ctx["state"], page: Page): string {
 }
 
 export const OPEN_HERE_WITHOUT_URL = "open --here takes the URL to load in the tab you picked with `tab active`";
-export const OPEN_HERE_SETUP = "open --here doesn't add init scripts or devtools to the tab you picked with `tab active`; drop --enable and --init-script";
+export const OPEN_HERE_SETUP = "open --here doesn't add init scripts, devtools or page modes to the tab you picked with `tab active`; drop --enable, --init-script, --lean and --instant-motion";
 export const OPEN_HERE_SCOPED = "open --here only runs outside a tab handle, on the tab you picked with `tab active`: drop --here to load the URL in the handle's own tab";
 export const OPEN_HERE_OFFSCREEN = "open --here --show would take the tab you picked out of its off-screen viewport; drop --show";
 
 export const PROFILE_NEEDS_NAME = "--profile needs the name of an Ardia profile";
+
+function hasScopedSetup(ctx: Ctx, options: Parsed): boolean {
+  const values = [
+    options["enable"], options["init_script"], options["capture_console"], options["lean"], options["instant_motion"],
+    ctx.options["enable"], ctx.options["init_script"], ctx.options["init_scripts"], ctx.options["capture_console"], ctx.options["lean"], ctx.options["instant_motion"],
+  ];
+  return values.some((value) => (Array.isArray(value) ? value.length > 0 : Boolean(value)));
+}
 
 export async function cmdOpen(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, OPEN_FLAGS);
@@ -472,14 +510,14 @@ export async function cmdOpen(ctx: Ctx, argv: string[]): Promise<Result> {
   if (scoped !== null && !options["here"]) {
     const state = ctx.state;
     await state.connect();
-    if ((args.length > 0 || wantsShow(ctx, options)) && (scoped === state.attached || !state.opened.has(scoped))) {
+    if ((args.length > 0 || wantsShow(ctx, options) || hasScopedSetup(ctx, options)) && (scoped === state.attached || !state.opened.has(scoped))) {
       const page = await state.page(scoped);
-      refuseOnBorrowed(ctx, page, "navigate");
+      refuseOnBorrowed(ctx, page, args.length > 0 ? "navigate" : "change the settings of");
     }
     return openTab(ctx, options, args, null, scoped);
   }
   if (!options["here"]) return openTab(ctx, options, args, null);
-  const setup = [options["enable"], options["init_script"], ctx.options["enable"], ctx.options["init_script"], ctx.options["init_scripts"]];
+  const setup = [options["enable"], options["init_script"], options["lean"], options["instant_motion"], ctx.options["enable"], ctx.options["init_script"], ctx.options["init_scripts"], ctx.options["lean"], ctx.options["instant_motion"]];
   if (setup.some((value) => (Array.isArray(value) ? value.length > 0 : Boolean(value)))) throw new Usage(OPEN_HERE_SETUP);
   if (args.length === 0) throw new Usage(OPEN_HERE_WITHOUT_URL);
   const state = ctx.state;

@@ -35,6 +35,9 @@ export const SETUP_NAMES: Readonly<Record<string, string>> = {
   "Emulation.setEmulatedMedia": "the emulated media",
   "Network.emulateNetworkConditions": "offline mode",
   "Network.setExtraHTTPHeaders": "the extra headers",
+  "Network.setBlockedURLs": "lean mode",
+  "Ardia.setLeanMode": "lean mode",
+  "Animation.setPlaybackRate": "instant motion",
 };
 export const ROUTE_PATTERNS = [{ urlPattern: "*", requestStage: "Request" }];
 const BUSY_WHY = (probe: number) =>
@@ -51,7 +54,7 @@ export type World = { frame: string; loader: string | null; context: number; han
 export type Frame = { id: string; url: string; loader: string | null; parent: string | null; name: string; origin: string };
 export type Lifecycle = { loader: string | null; names: Set<string> };
 export type Viewport = [number, number] | null;
-export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null };
+export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null; markBusy?: boolean };
 export type CallOptions = { frame?: string | null; byValue?: boolean; awaitPromise?: boolean; timeout?: number; read?: boolean };
 
 export interface PageInput {
@@ -136,6 +139,7 @@ export class Page {
   readonly scriptSources = new Map<string, string>();
   readonly scriptIds = new Map<string, string>();
   readonly overrides = new Map<string, CdpResult | null>();
+  userMediaFeatures: Record<string, string>[] | null = null;
   attaches = 0;
   navigationsSent = 0;
   needsRestore = false;
@@ -342,16 +346,36 @@ export class Page {
       }
       done.add(step);
     }
-    for (const [method, params] of [...this.overrides]) {
+    const orderedOverrides = [...this.overrides].sort(([a], [b]) =>
+      a === "Animation.setPlaybackRate" ? -1 : b === "Animation.setPlaybackRate" ? 1 : 0,
+    );
+    for (const [method] of orderedOverrides) {
       const step = `override\u0000${method}`;
-      if (done.has(step)) continue;
+      if (done.has(step) || !this.overrides.has(method)) continue;
+      const params = this.overrides.get(method) ?? null;
       try {
+        if (method === "Animation.setPlaybackRate") await this.send("Animation.enable");
+        else if (method === "Network.setBlockedURLs" && !this.networkOn) await this.enableNetwork();
         await this.send(method, params);
         restored += 1;
       } catch (error) {
         if (!ignorable(error)) throw error;
         lost.push(SETUP_NAMES[method] ?? method);
         this.overrides.delete(method);
+        if (method === "Ardia.setLeanMode" || method === "Network.setBlockedURLs") {
+          if (![...this.state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode") || other.overrides.has("Network.setBlockedURLs"))) {
+            this.state.leases.delete("lean");
+          }
+        } else if (method === "Animation.setPlaybackRate") {
+          if (this.userMediaFeatures === null) {
+            this.overrides.delete("Emulation.setEmulatedMedia");
+          } else {
+            this.overrides.set("Emulation.setEmulatedMedia", { features: this.userMediaFeatures.map((item) => ({ ...item })) });
+          }
+          if (![...this.state.pages.values()].some((other) => other.overrides.has("Animation.setPlaybackRate"))) {
+            this.state.leases.delete("motion");
+          }
+        }
       }
       done.add(step);
     }
@@ -469,7 +493,7 @@ export class Page {
         throw new BrowseError(DETACHED, null, "tab_detached");
       }
       if (error instanceof CdpTimeout) {
-        this.unansweredAt = monotonic();
+        if (options.markBusy !== false) this.unansweredAt = monotonic();
         if (unknown) throw new OutcomeUnknown(`\`${method}\``, `Ardia didn't answer ${method} in ${formatG(timeout)}s after it was sent`);
         throw new PageBusy(method, timeout, BUSY_WHY(BUSY_PROBE));
       }

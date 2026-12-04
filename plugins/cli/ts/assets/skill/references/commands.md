@@ -45,7 +45,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **mouse**: `ardia browse mouse click <x> <y> [left|right|middle] [--count 1..3] | dblclick <x> <y> [button] | move <x> <y> | down [button] | up [button] | wheel <dy> [dx] [--humanize]`
 - **network**: `ardia browse network requests [--reload] [--filter p] [--type t] [--method m] [--status 2xx] [--clear] | request <id>` · `--reload starts recording and reloads the page, so its own loads are listed (--type xhr,fetch: its data calls)` · `| har start [--content text|all|none] | har stop [path] | route <url> [--abort|--body json] | unroute [url]`
 - **notes**: `ardia browse notes [get|set|append|list|rm] [site] [text|-]  (also `ardia notes`)`
-- **open** (also goto, navigate, visit): `ardia browse open [url] [--read] [--enable react-devtools] [--init-script <path>] [--capture-console] [--label name] [--here] [--profile name]`
+- **open** (also goto, navigate, visit): `ardia browse open [url] [--read] [--lean] [--instant-motion] [--enable react-devtools] [--init-script <path>] [--capture-console] [--label name] [--here] [--profile name]`
 - **pdf**: `ardia browse pdf <path> [--landscape]`
 - **perf**: `ardia browse perf trace [--duration 5s] [--reload] [--out <file.json>]` · `ardia browse perf insight [--reload] [--duration 3s] [--crux]` · `ardia browse perf insight --trace <file.json>`
 - **plugin**: `ardia browse plugin add <npm-name[@version] | owner/repo[#ref]> [--name n] [--capability c]... | list | show <name>` · `| remove <name> | run <name> <type> [--payload json]`
@@ -54,7 +54,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **pushstate**: `ardia browse pushstate <url>`
 - **query**: `ardia browse query <sel> [--fields name=<sel>,price=<sel>,url=<sel>@href] [--field k=<sel>] [--limit n] [--all]`
 - **react**: `ardia browse react tree | inspect <id> | renders start | renders stop | suspense [--only-dynamic]`
-- **read**: `ardia browse read [url] --fast [--outline] [--filter <pattern>]` · `ardia browse read [url...] [--links <pattern>] [-s <selector>] [--stdin] [--limit n] [--timeout ms] [--http] [--auto] [--list] [--out <file>] [--nav]` · `ardia browse read [-s <list>] --scroll [--limit rows] [--match <text>] [--timeout ms]` · `ardia browse read --data [--block n|id] [--fields a,b.c] [--where field=value] [--limit n]`
+- **read**: `ardia browse read [url] --fast [--outline] [--filter <pattern>]` · `ardia browse read [url...] [--links <pattern>] [-s <selector>] [--stdin] [--limit n] [--timeout ms] [--http] [--auto] [--lean] [--list] [--out <file>] [--nav]` · `ardia browse read [-s <list>] --scroll [--limit rows] [--match <text>] [--timeout ms]` · `ardia browse read --data [--block n|id] [--fields a,b.c] [--where field=value] [--limit n]`
 - **read-urls**: `ardia browse read-urls <url> [url...] [-s <selector>] [--concurrency n] [--timeout s] [--max-chars n]`
 - **record**: `ardia browse record start <path.webm> [url] | stop | restart <path.webm> [url]`
 - **reload** (also refresh): `ardia browse reload`
@@ -66,7 +66,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **scrollintoview** (also scrollinto): `ardia browse scrollintoview <sel> [--humanize]`
 - **select**: `ardia browse select <sel> <value...> [--humanize] [--no-changes]`
 - **session**: `ardia browse session | info | list | id [--scope cwd|worktree] [--prefix p]`
-- **set**: `ardia browse set viewport <w> <h> [scale] | viewport reset | device <name> | geo <lat> <lng> | offline [on|off] | headers <json>` · `| credentials <user> <pass> | media [dark|light|no-preference] [reduced-motion]` · `| permission geolocation|notifications|camera|microphone|clipboard [more …]`
+- **set**: `ardia browse set viewport <w> <h> [scale] | viewport reset | device <name> | geo <lat> <lng> | offline [on|off] | headers <json>` · `| credentials <user> <pass> | media [dark|light|no-preference] [reduced-motion]` · `| lean on|off | motion instant|normal` · `| permission geolocation|notifications|camera|microphone|clipboard [more …]`
 - **snapshot** (also snap): `ardia browse snapshot [-i] [-c] [-d <n>] [-s <sel>] [-u] [--diff | --diff-new] [--all] [--fold] [--with-screenshot <png>]` · `ardia browse snapshot find <query | /pattern/> [-i] [-s <sel>] [--all]`
 - **state**: `ardia browse state save|load <path>`
 - **storage**: `ardia browse storage local|session [get [key] | set <key> <value> | remove <key> | clear]`

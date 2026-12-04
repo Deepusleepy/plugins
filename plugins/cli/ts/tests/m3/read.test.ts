@@ -273,7 +273,7 @@ describe("CookieFileTest", () => {
   });
 });
 
-type Reader = { targetId: string; sessionId: string | null; attach(): Promise<void>; keepAwake(): Promise<void>; enableNetwork(): Promise<void>; detach(): void };
+type Reader = { targetId: string; sessionId: string | null; overrides: Map<string, Record<string, unknown>>; attach(): Promise<void>; keepAwake(): Promise<void>; enableNetwork(): Promise<void>; detach(): void };
 
 function readerState() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ardia-d4-read-"));
@@ -320,6 +320,7 @@ describe("ReadingTabs", () => {
       const page: Reader = {
         targetId,
         sessionId: `S${targetId}`,
+        overrides: new Map(),
         async attach() {
           if (found.refuseAttach.has(targetId)) throw new BrowseError("Target.attachToTarget: No target with given id found");
         },
