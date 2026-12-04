@@ -240,7 +240,7 @@
     }
     const urls = [];
     for (const url of words(what)) urls.push(await absolute(url));
-    const rest = flags(options, { links: "--links", selector: "-s", limit: "--limit", timeout: "--timeout", http: "--http" });
+    const rest = flags(options, { links: "--links", selector: "-s", limit: "--limit", timeout: "--timeout", http: "--http", auto: "--auto" });
     if (options.links != null || options.limit != null || urls.length <= READ_BATCH) return (await browse(["read"].concat(urls, rest))).data.pages;
     const pages = [];
     for (let i = 0; i < urls.length; i += READ_BATCH) pages.push(...(await browse(["read"].concat(urls.slice(i, i + READ_BATCH), rest))).data.pages);

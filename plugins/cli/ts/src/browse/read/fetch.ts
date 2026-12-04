@@ -153,7 +153,35 @@ export function requestUrl(url: string): string {
   }
 }
 
-export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, binary: BinaryMode = "refuse", guard: HopGuard | null = null): Promise<Fetched> {
+function raceSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    work.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function fetchUrl(
+  url: string,
+  timeout: number,
+  accept = ACCEPT,
+  binary: BinaryMode = "refuse",
+  guard: HopGuard | null = null,
+  totalDeadline = false,
+): Promise<Fetched> {
   const parts = urlsplit(url);
   if (parts.scheme !== "http" && parts.scheme !== "https") throw new BrowseError(`read fetches http(s) URLs only, not ${url}`);
   const requested = requestUrl(url);
@@ -162,7 +190,10 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
   const stop = () => controller.abort(new Cancelled());
   outer?.addEventListener("abort", stop, { once: true });
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let armedOnce = false;
   const arm = () => {
+    if (totalDeadline && armedOnce) return;
+    armedOnce = true;
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new FetchTimeout("timed out")), Math.max(1, timeout * 1000));
   };
@@ -175,7 +206,7 @@ export async function fetchUrl(url: string, timeout: number, accept = ACCEPT, bi
       let target = requested;
       let landed = url;
       for (let hop = 0; ; hop += 1) {
-        const pinned = guard === null ? null : await untilCancelled(guard.check(target));
+        const pinned = guard === null ? null : await untilCancelled(raceSignal(guard.check(target), controller.signal));
         if (guard !== null && pinned === null) throw new UnsafeAddress(target);
         response = await untilCancelled(
           guard !== null && pinned !== null
@@ -268,9 +299,13 @@ export function fastResult(url: string, found: FastResult): Result {
   );
 }
 
+const SPA_HTML_MARKER = /<div[^>]+id=["'](?:root|app|__next|__nuxt)["'][^>]*>\s*<\/div>|<noscript[^>]*>[\s\S]{0,240}(?:enable javascript|javascript (?:is )?required|turn javascript on)/iu;
+
 export async function run(given: string, options: ReadOptions, globalOptions: ReadOptions, guard: HopGuard | null = null): Promise<Result> {
   const url = normalizeUrl(given);
-  const timeout = Number(options["timeout"] || 10000) / 1000;
+  const rawTimeout = Number(options["timeout"] || 10000) / 1000;
+  const speculative = Boolean(options["speculative"]);
+  const timeout = speculative ? Math.min(rawTimeout, 4) : rawTimeout;
   const filter = (options["filter"] as string | undefined) ?? null;
   if (options["fast"]) {
     const probe: Probe = { tried: [], binary: null, guard: null };
@@ -293,7 +328,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
     return new Result({ content, source, contentType: "text/plain", url }, content, true);
   }
   const saving = Boolean(globalOptions["out_body"]);
-  let [status, kind, text, final, binary] = await fetchUrl(url, timeout, ACCEPT, saving ? "keep" : "refuse", guard);
+  let [status, kind, text, final, binary] = await fetchUrl(url, timeout, ACCEPT, saving ? "keep" : "refuse", guard, speculative);
   if (status >= 400) throw new BrowseError(`${url} answered HTTP ${status}`);
   if (binary !== undefined) {
     if (options["require_md"]) throw new BrowseError(`${url} didn't answer with text/markdown (got ${kind})`);
@@ -302,7 +337,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
     return result;
   }
   let source = "response";
-  if (!MARKDOWN_TYPES.includes(kind) && !options["raw"]) {
+  if (!speculative && !MARKDOWN_TYPES.includes(kind) && !options["raw"]) {
     if (!urlsplit(final).path.endsWith(".md")) {
       const [mdStatus, mdKind, mdText, mdFinal] = await fetchUrl(`${rstripSlash(final)}.md`, timeout, ACCEPT, "skip", guard);
       if (mdStatus === 200 && mdText && (MARKDOWN_TYPES.includes(mdKind) || (mdKind === "text/plain" && mdText && !mdText.slice(0, 300).toLowerCase().includes("<html")))) {
@@ -326,8 +361,10 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
   if (options["require_md"] && !MARKDOWN_TYPES.includes(kind)) throw new BrowseError(`${url} didn't answer with text/markdown (got ${kind || "nothing"})`);
   let content = text;
   let title = "";
+  let spaHint = false;
   if (!options["raw"] && kind === "text/html") {
-    const extracted = extractHtml(text, true, false, final);
+    spaHint = SPA_HTML_MARKER.test(text);
+    const extracted = extractHtml(text, true, Boolean(options["nav"]), final);
     content = extracted.content;
     title = extracted.title;
     source = "html-extract";
@@ -335,5 +372,7 @@ export async function run(given: string, options: ReadOptions, globalOptions: Re
   if (!options["raw"]) content = postProcess(content, { outline: options["outline"], filter });
   const maxOutput = globalOptions["max_output"];
   const truncated = Boolean(maxOutput && [...content].length > Number(maxOutput));
-  return new Result({ content, contentType: kind, finalUrl: final, source, title, truncated, url }, content, true);
+  const payload: Record<string, unknown> = { content, contentType: kind, finalUrl: final, source, title, truncated, url };
+  if (speculative && spaHint) payload["spaHint"] = true;
+  return new Result(payload, content, true);
 }

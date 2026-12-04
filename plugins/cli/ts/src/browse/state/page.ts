@@ -143,6 +143,7 @@ export class Page {
   title = "";
   dragIntercepted: ((data: Json) => void) | null = null;
   fileChooserOpened: ((params: Json, session: string | null) => void) | null = null;
+  fetchGuarded = false;
   crashed = false;
   needsEnable = false;
   dialogAttach = false;
