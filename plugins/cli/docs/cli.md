@@ -2826,8 +2826,8 @@ HOME=/tmp/ardia-cli-home ARDIA_CLI_URL=file:///tmp/ardia-cli-out/ardia-cli-0.0.1
 
 Any Chromium works for `--port`: `chromium --headless=new --remote-debugging-port=<port> --user-data-dir=<scratch>`.
 
-`bun run test` in `plugins/cli/ts` runs the unit and process tests (`ts/tests`, every file but the parity runner's,
-`--parallel`). Tests that run the program need it built first (`sh scripts/build.sh`, giving `ts/dist/ardia-ts` and
+`bun run test` in `plugins/cli/ts` runs the unit and process tests (`ts/tests`, every file but the parity runner's
+and the m3 replay corpus, `--parallel`); `bun run test:replay` runs the replay corpus by itself. Tests that run the program need it built first (`sh scripts/build.sh`, giving `ts/dist/ardia-ts` and
 its addon; `ARDIA_TS_CLI` names another build). Besides the browse tests (Testing it, above) they cover config and
 theme commands, userscripts (matching, import confinement, store rollback and recovery, symlink refusal), hooks,
 plugins, skills, telemetry and feedback against local stubs, and `ts/tests/shipping/`: `build-smoke.test.ts`
@@ -2848,7 +2848,7 @@ CI (`.github/workflows/cli.yml`) runs on every pull request, where `route` skips
 | Job | What it runs |
 | --- | --- |
 | `route` | decides which jobs run from the changed paths |
-| `typescript`, macOS 15 and Ubuntu 24.04 | `tsrs` type checks (the program and `tests/m3`), `scripts/build.sh` with the addon checked against Node's headers, the plugin packaged as the release does and checked by `.github/release/check-build.sh`, `ts/dist/ardia-ts plugins check` on `plugin.json`, and `bun run test` |
+| `typescript`, macOS 15 and Ubuntu 24.04 | `tsrs` type checks (the program and `tests/m3`), `scripts/build.sh` with the addon checked against Node's headers, the plugin packaged as the release does and checked by `.github/release/check-build.sh`, `ts/dist/ardia-ts plugins check` on `plugin.json`, `bun run test`, then `bun run test:replay` |
 | `parity`, macOS 15 and Ubuntu 24.04 | `scripts/build.sh`, then `bun run test:parity` (once `ts/tests/parity` exists) |
 | `schema` | `ts/assets/plugin.schema.json` against ardia `main`'s `docs/plugin.schema.json` |
 | `main` | once `plugins/cli/main/package.json` exists, `plugins/cli/main` (manifest v2): `npm ci`, typecheck, build and test |
