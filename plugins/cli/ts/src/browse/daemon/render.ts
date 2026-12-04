@@ -342,7 +342,7 @@ export function encodeAnswer(
       : new BrowseError(`The answer was too large (${data.length} bytes, the limit is ${limit}); narrow it (snapshot -s, -d, --max-output)`);
   const [exit, shownOut, shownErr] = renderPlain({ json: asJson }, null, error);
   const given = fields.find(([key]) => key === "code")?.[1];
-  const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics");
+  const kept = fields.filter(([key]) => key === "daemon" || key === "failed_step_command" || key === "metrics" || key === "req_id");
   const shownCode = error.code ?? (typeof given === "string" && given ? given : FAILED_WITHOUT_CODE);
   const fallback = (extra: [string, Value][]) =>
     Buffer.from(`${dumps(new Map<string, Value>([["exit", BigInt(exit)], ["out", shownOut], ["err", shownErr], ["code", shownCode], ...extra]), "spaced", true)}\n`, "utf8");

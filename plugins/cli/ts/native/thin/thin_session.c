@@ -140,8 +140,13 @@ static bool valid_git_dir(const char *git_dir) {
 }
 
 static bool config_has_custom(const char *cfg_path) {
-  int fd = open(cfg_path, O_RDONLY | O_CLOEXEC);
+  int fd = open(cfg_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return errno != ENOENT;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return true;
+  }
   char buf[65536];
   ssize_t n = read(fd, buf, sizeof(buf) - 1);
   close(fd);
@@ -184,8 +189,13 @@ static bool has_custom_git_config(const char *git_dir) {
   char cpath[PATH_MAX];
   w = snprintf(cpath, sizeof(cpath), "%s/commondir", git_dir);
   if (w <= 0 || (size_t)w >= sizeof(cpath)) return true;
-  int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+  int fd = open(cpath, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   if (fd >= 0) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      close(fd);
+      return true;
+    }
     char rel[PATH_MAX];
     ssize_t n = read(fd, rel, sizeof(rel) - 1);
     close(fd);
@@ -252,8 +262,13 @@ static bool compute_worktree_root(const char *cwd, char out[PATH_MAX]) {
           return true;
         }
       } else if (S_ISREG(st.st_mode)) {
-        int fd = open(marker, O_RDONLY | O_CLOEXEC);
+        int fd = open(marker, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return false;
+        struct stat mst;
+        if (fstat(fd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
+          close(fd);
+          return false;
+        }
         char line[PATH_MAX + 32];
         ssize_t n = read(fd, line, sizeof(line) - 1);
         close(fd);

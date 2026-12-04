@@ -37,6 +37,11 @@ esac
 bun=$(command -v bun 2>/dev/null || true)
 [ -n "$bun" ] || bun=$HOME/.bun/bin/bun
 [ -x "$bun" ] || { echo "build.sh: bun not found" >&2; exit 1; }
+case $(basename "$out") in
+  ardia-core|ardia-libc.so)
+    echo "build.sh: --out cannot be named $(basename "$out") (collides with companion binary)" >&2
+    exit 64 ;;
+esac
 mkdir -p "$(dirname "$out")"
 cd "$here"
 addon=$(dirname "$out")/ardia-libc.so

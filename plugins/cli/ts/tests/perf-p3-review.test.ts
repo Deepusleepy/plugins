@@ -1,0 +1,617 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { parseConfig } from "../src/browse/daemon/config.ts";
+import { encodeAnswer } from "../src/browse/daemon/render.ts";
+import { Daemon } from "../src/browse/daemon/server.ts";
+import { dumps } from "../src/json.ts";
+import { loadLibc } from "../src/libc.ts";
+
+const TS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BIN = path.join(TS_DIR, "dist", "ardia-ts");
+const CORE = path.join(TS_DIR, "dist", "ardia-core");
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop() as string;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function sessionKeyFor(dir: string, session: string, build: string): string {
+  const seed = Buffer.from(`\0token:${dir}\0${session}\0build:${build}`, "utf8");
+  return crypto.createHash("sha256").update(seed).digest("hex").slice(0, 24);
+}
+
+function makeSocketServer(
+  session: string,
+  build: string,
+  onRequest: (
+    req: Record<string, unknown>,
+    send: (reply: Record<string, unknown>) => void,
+    socket: net.Socket,
+    connIndex: number,
+  ) => void,
+): Promise<{ dir: string; sockPath: string; key: string; connections: () => number; close: () => Promise<void> }> {
+  const dir = makeTempDir("ardia-p3r-");
+  const browseDir = path.join(dir, "Browse");
+  fs.mkdirSync(browseDir, { mode: 0o700, recursive: true });
+  fs.chmodSync(dir, 0o700);
+  const key = sessionKeyFor(dir, session, build);
+  const sockPath = path.join(browseDir, `${key}.sock`);
+  let connCount = 0;
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    connCount += 1;
+    const idx = connCount;
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    let buf = "";
+    const send = (reply: Record<string, unknown>) => {
+      if (!socket.destroyed) socket.write(`${JSON.stringify(reply)}\n`);
+    };
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as Record<string, unknown>;
+        onRequest(req, send, socket, idx);
+      }
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, () => {
+      fs.chmodSync(sockPath, 0o600);
+      resolve({
+        dir,
+        sockPath,
+        key,
+        connections: () => connCount,
+        close: () =>
+          new Promise<void>((done) => {
+            for (const s of sockets) s.destroy();
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+function runStdioProcess(
+  exe: string,
+  args: string[],
+  env: Record<string, string>,
+  lines: string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(exe, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString("utf8");
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString("utf8");
+    });
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+    for (const line of lines) child.stdin.write(`${line}\n`);
+    child.stdin.end();
+  });
+}
+
+describe("PR P3 review hardening regressions", () => {
+  test("P1-1: encodeAnswer preserves req_id on oversized replies so subsequent requests succeed", async () => {
+    const encoded = encodeAnswer(0, "x".repeat(4096), "", [["req_id", 42n], ["daemon", "ts/test"]], 512, "eval", false);
+    const parsed = JSON.parse(encoded.toString("utf8")) as Record<string, unknown>;
+    expect(parsed["req_id"]).toBe(42);
+    expect(parsed["exit"]).toBe(1);
+
+    loadLibc(path.join(TS_DIR, "dist", "ardia-libc.so"));
+    const tmp = makeTempDir("ardia-p3r-oversize-");
+    const browse = path.join(tmp, "Browse");
+    fs.mkdirSync(browse, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "112233445566778899aabbcc";
+    const cfg = new Map<string, unknown>([
+      ["session", "p3r-oversize"],
+      ["namespace", "default"],
+      ["key", key],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", null],
+      ["endpoint_label", "test"],
+      ["idle_timeout_ms", 60000n],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", key],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    (daemon as unknown as { encodeRequest: (req: Record<string, unknown>, stop: AbortController, reqId: number | null) => Promise<Buffer> }).encodeRequest = async (req, _stop, reqId) => {
+      const argv = req["argv"] as string[];
+      if (argv[0] === "big") {
+        return encodeAnswer(0, "a".repeat(2048), "", [["req_id", BigInt(reqId ?? 0)], ["daemon", "ts/test"]], 512, "eval", false);
+      }
+      return encodeAnswer(0, "second-ok\n", "", [["req_id", BigInt(reqId ?? 0)], ["daemon", "ts/test"]], 512, "eval", false);
+    };
+    const written: string[] = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pause() {},
+      resume() {},
+      write(chunk: Buffer | string, cb?: (err?: Error | null) => void) {
+        written.push(Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk);
+        cb?.(null);
+        return true;
+      },
+      end() {},
+      destroy() {
+        this.destroyed = true;
+      },
+    });
+    try {
+      const firstReq = { keep_alive: true, req_id: 1, argv: ["big"], options: {}, cwd: tmp, env: {} };
+      const secondReq = Buffer.from(`${JSON.stringify({ keep_alive: true, req_id: 2, argv: ["small"], options: {}, cwd: tmp, env: {} })}\n`, "utf8");
+      const run = (daemon as unknown as { handlePersistent: (s: unknown, req: Record<string, unknown>, tail: Buffer) => Promise<void> }).handlePersistent(
+        fakeSocket,
+        firstReq,
+        secondReq,
+      );
+      fakeSocket.readableEnded = true;
+      fakeSocket.emit("end");
+      await run;
+      const replies = written
+        .join("")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const r1 = replies.find((r) => r["req_id"] === 1);
+      const r2 = replies.find((r) => r["req_id"] === 2);
+      expect(r1).toBeDefined();
+      expect(r1?.["exit"]).toBe(1);
+      expect(r2).toBeDefined();
+      expect(r2?.["exit"]).toBe(0);
+      expect(r2?.["out"]).toBe("second-ok\n");
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+    }
+  });
+
+  test("P1-2: daemon handlePersistent pauses socket reads on outbound write backlog and resumes on drain", async () => {
+    loadLibc(path.join(TS_DIR, "dist", "ardia-libc.so"));
+    const tmp = makeTempDir("ardia-p3r-bp-");
+    const browse = path.join(tmp, "Browse");
+    fs.mkdirSync(browse, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "2233445566778899aabbccdd";
+    const cfg = new Map<string, unknown>([
+      ["session", "p3r-bp"],
+      ["namespace", "default"],
+      ["key", key],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", null],
+      ["endpoint_label", "test"],
+      ["idle_timeout_ms", 60000n],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", key],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    const bigPayload = Buffer.from(`${JSON.stringify({ exit: 0, out: "z".repeat(5 * 1024 * 1024), err: "", req_id: 1 })}\n`, "utf8");
+    (daemon as unknown as { encodeRequest: (req: Record<string, unknown>, stop: AbortController, reqId: number | null) => Promise<Buffer> }).encodeRequest = async (_req, _stop, reqId) => {
+      if (reqId === 1 || reqId === 2) return bigPayload;
+      return Buffer.from(`${JSON.stringify({ exit: 0, out: "ok\n", err: "", req_id: reqId })}\n`, "utf8");
+    };
+    let pauses = 0;
+    let resumes = 0;
+    const pendingCallbacks: (() => void)[] = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pause() {
+        pauses += 1;
+      },
+      resume() {
+        resumes += 1;
+      },
+      write(_chunk: Buffer | string, cb?: (err?: Error | null) => void) {
+        if (cb) pendingCallbacks.push(() => cb(null));
+        return true;
+      },
+      end() {},
+      destroy() {
+        this.destroyed = true;
+      },
+    });
+    try {
+      const firstReq = { keep_alive: true, req_id: 1, argv: ["a"], options: {}, cwd: tmp, env: {} };
+      const tail = Buffer.from(`${JSON.stringify({ keep_alive: true, req_id: 2, argv: ["b"], options: {}, cwd: tmp, env: {} })}\n`, "utf8");
+      const run = (daemon as unknown as { handlePersistent: (s: unknown, req: Record<string, unknown>, tail: Buffer) => Promise<void> }).handlePersistent(
+        fakeSocket,
+        firstReq,
+        tail,
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(pauses).toBeGreaterThanOrEqual(1);
+      const resumesBefore = resumes;
+      while (pendingCallbacks.length > 0) {
+        pendingCallbacks.shift()!();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(resumes).toBeGreaterThan(resumesBefore);
+      fakeSocket.readableEnded = true;
+      fakeSocket.emit("end");
+      await run;
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+    }
+  });
+
+  test("P2-1: TS fallback retires closing connection after close and session_closing and opens fresh socket", async () => {
+    const build = "p3r-close";
+    const srv = await makeSocketServer("p3r-close-s", build, (req, send) => {
+      const reqId = req["req_id"] as number;
+      const argv = req["argv"] as string[];
+      if (argv[0] === "close") {
+        send({ req_id: reqId, exit: 0, out: "closed\n", err: "" });
+        return;
+      }
+      if (argv[0] === "closing-err") {
+        send({ req_id: reqId, exit: 1, out: "", err: "closing\n", code: "session_closing" });
+        return;
+      }
+      send({ req_id: reqId, exit: 0, out: `ok-${reqId}\n`, err: "" });
+    });
+    try {
+      const child = spawn(CORE, ["browse", "--session", "p3r-close-s", "--data-dir", srv.dir, "stdio"], {
+        env: { ...process.env, ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const replies: Record<string, unknown>[] = [];
+      let buf = "";
+      let notify: (() => void) | null = null;
+      child.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl < 0) break;
+          replies.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+          buf = buf.slice(nl + 1);
+        }
+        notify?.();
+      });
+      const waitForCount = async (n: number) => {
+        const deadline = Date.now() + 5000;
+        while (replies.length < n && Date.now() < deadline) {
+          await new Promise<void>((r) => {
+            notify = r;
+            setTimeout(r, 25);
+          });
+        }
+      };
+      child.stdin.write(`${JSON.stringify({ id: 1, argv: ["close"] })}\n`);
+      await waitForCount(1);
+      child.stdin.write(`${JSON.stringify({ id: 2, argv: ["closing-err"] })}\n`);
+      await waitForCount(2);
+      child.stdin.write(`${JSON.stringify({ id: 3, argv: ["get", "title"] })}\n`);
+      await waitForCount(3);
+      child.stdin.end();
+      const exitCode = await new Promise<number>((r) => child.once("close", (c) => r(c ?? -1)));
+      expect(exitCode).toBe(0);
+      expect(replies.map((r) => [r["id"], r["ok"]])).toEqual([
+        [1, true],
+        [2, false],
+        [3, true],
+      ]);
+      expect(srv.connections()).toBe(3);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("P2-2: TS fallback resolves cancelled request immediately while connect is pending", async () => {
+    const dir = makeTempDir("ardia-p3r-cancel-");
+    const browseDir = path.join(dir, "Browse");
+    fs.mkdirSync(browseDir, { mode: 0o700, recursive: true });
+    fs.chmodSync(dir, 0o700);
+    const build = "p3r-cancel";
+    const session = "p3r-cancel-s";
+    const key = sessionKeyFor(dir, session, build);
+    const lockPath = path.join(browseDir, `${key}.lock`);
+    const sockPath = path.join(browseDir, `${key}.sock`);
+    const holder = spawn(
+      "python3",
+      ["-c", "import fcntl, sys, time; f = open(sys.argv[1], 'w'); fcntl.flock(f, fcntl.LOCK_EX); print('locked', flush=True); time.sleep(30)", lockPath],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    await new Promise<void>((resolve) => {
+      holder.stdout.once("data", () => resolve());
+    });
+    let server: net.Server | null = null;
+    try {
+      const child = spawn(CORE, ["browse", "--session", session, "--data-dir", dir, "stdio"], {
+        env: { ...process.env, ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const replies: Record<string, unknown>[] = [];
+      let buf = "";
+      let notify: (() => void) | null = null;
+      child.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl < 0) break;
+          replies.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+          buf = buf.slice(nl + 1);
+        }
+        notify?.();
+      });
+      const waitForCount = async (n: number, ms = 3000) => {
+        const deadline = Date.now() + ms;
+        while (replies.length < n && Date.now() < deadline) {
+          await new Promise<void>((r) => {
+            notify = r;
+            setTimeout(r, 20);
+          });
+        }
+      };
+      const t0 = Date.now();
+      child.stdin.write(`${JSON.stringify({ id: "c1", argv: ["get", "title"] })}\n`);
+      child.stdin.write(`${JSON.stringify({ id: "k2", argv: ["get", "url"] })}\n`);
+      child.stdin.write(`${JSON.stringify({ cancel: "c1" })}\n`);
+      await waitForCount(1, 2000);
+      const cancelElapsed = Date.now() - t0;
+      expect(replies.length).toBe(1);
+      expect(replies[0]?.["id"]).toBe("c1");
+      expect(replies[0]?.["code"]).toBe("interrupted");
+      expect(replies[0]?.["exit"]).toBe(130);
+      expect(cancelElapsed).toBeLessThan(2000);
+
+      server = net.createServer((socket) => {
+        let sbuf = "";
+        socket.on("data", (chunk) => {
+          sbuf += chunk.toString("utf8");
+          for (;;) {
+            const nl = sbuf.indexOf("\n");
+            if (nl < 0) break;
+            const req = JSON.parse(sbuf.slice(0, nl)) as Record<string, unknown>;
+            sbuf = sbuf.slice(nl + 1);
+            socket.write(`${JSON.stringify({ req_id: req["req_id"], exit: 0, out: "kept-ok\n", err: "" })}\n`);
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        server!.once("error", reject);
+        server!.listen(sockPath, () => {
+          fs.chmodSync(sockPath, 0o600);
+          resolve();
+        });
+      });
+      await waitForCount(2, 4000);
+      child.stdin.end();
+      const exitCode = await new Promise<number>((r) => child.once("close", (c) => r(c ?? -1)));
+      expect(exitCode).toBe(0);
+      expect(replies.length).toBe(2);
+      expect(replies[1]?.["id"]).toBe("k2");
+      expect(replies[1]?.["ok"]).toBe(true);
+      expect(replies[1]?.["out"]).toBe("kept-ok\n");
+    } finally {
+      holder.kill("SIGKILL");
+      if (server !== null) {
+        await new Promise<void>((r) => server!.close(() => r()));
+      }
+    }
+  });
+
+  test("P2-4: native C11 stdio exits cleanly without hanging when stdin fd 0 is closed", () => {
+    const dir = makeTempDir("ardia-p3r-nval-");
+    const t0 = Date.now();
+    const res = spawnSync("sh", ["-c", 'exec "$1" browse --session p3r-nval --data-dir "$2" stdio 0<&-', "sh", BIN, dir], {
+      env: { ...process.env, ARDIA_TELEMETRY: "off" },
+      timeout: 5000,
+    });
+    expect(res.status).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(4000);
+  });
+
+  test("P2-5: both native C11 and TS fallback refuse FIFO script files without blocking", async () => {
+    const build = "p3r-fifo";
+    const srv = await makeSocketServer("p3r-fifo-s", build, (req, send) => {
+      send({ req_id: req["req_id"], exit: 0, out: "ok\n", err: "" });
+    });
+    try {
+      const fifoPath = path.join(srv.dir, "pipe.js");
+      execFileSync("mkfifo", [fifoPath]);
+      for (const exe of [BIN, CORE]) {
+        const t0 = Date.now();
+        const res = await runStdioProcess(
+          exe,
+          ["browse", "--session", "p3r-fifo-s", "--data-dir", srv.dir, "stdio"],
+          { ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+          [JSON.stringify({ id: 1, argv: ["script", "-f", fifoPath] })],
+        );
+        expect(Date.now() - t0).toBeLessThan(4000);
+        expect(res.code).toBe(0);
+        const line = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+        expect(line["id"]).toBe(1);
+        expect(line["ok"]).toBe(false);
+        expect(line["code"]).toBe("usage_error");
+      }
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("P2-7: native C11 stdio uses length-aware JSON key checks so embedded NUL keys are ignored", async () => {
+    const build = "p3r-nul";
+    const srv = await makeSocketServer("p3r-nul-s", build, (req, send, socket) => {
+      const reqId = req["req_id"] as number;
+      socket.write(`{"req_id\\u0000x":999,"req_id":${reqId},"exit\\u0000x":1,"exit":0,"out":"nul-ok\\n","err":""}\n`);
+    });
+    try {
+      const res = await runStdioProcess(
+        BIN,
+        ["browse", "--session", "p3r-nul-s", "--data-dir", srv.dir, "stdio"],
+        { ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        [
+          '{"id\\u0000x":99,"id":1,"argv\\u0000x":["bad"],"argv":["get","title"],"cancel\\u0000x":1}',
+        ],
+      );
+      expect(res.code).toBe(0);
+      const reply = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+      expect(reply["id"]).toBe(1);
+      expect(reply["ok"]).toBe(true);
+      expect(reply["out"]).toBe("nul-ok\n");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("P2-8: native C11 stdio enforces MAX_RESPONSE_BYTES per frame, not across multi-reply chunks", async () => {
+    const dir = makeTempDir("ardia-p3r-frame-");
+    const testBin = path.join(dir, "ardia-thin-small-max");
+    const thinFiles = fs
+      .readdirSync(path.join(TS_DIR, "native", "thin"))
+      .filter((f) => f.endsWith(".c"))
+      .map((f) => path.join(TS_DIR, "native", "thin", f));
+    const cc = process.platform === "darwin" ? "xcrun" : "cc";
+    const ccArgs =
+      process.platform === "darwin"
+        ? ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-DMAX_RESPONSE_BYTES=4096", "-o", testBin, ...thinFiles]
+        : ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-D_GNU_SOURCE", "-pthread", "-DMAX_RESPONSE_BYTES=4096", "-o", testBin, ...thinFiles, "-lm"];
+    execFileSync(cc, ccArgs);
+    fs.copyFileSync(path.join(TS_DIR, "dist", "ardia-libc.so"), path.join(dir, "ardia-libc.so"));
+    fs.copyFileSync(CORE, path.join(dir, "ardia-core"));
+    fs.chmodSync(path.join(dir, "ardia-core"), 0o755);
+
+    const build = "p3r-frame";
+    const seenIds: number[] = [];
+    const srv = await makeSocketServer("p3r-frame-s", build, (req, _send, socket) => {
+      seenIds.push(req["req_id"] as number);
+      if (seenIds.length === 2) {
+        const p1 = JSON.stringify({ req_id: seenIds[0], exit: 0, out: "a".repeat(3000), err: "" });
+        const p2 = JSON.stringify({ req_id: seenIds[1], exit: 0, out: "b".repeat(3000), err: "" });
+        socket.write(`${p1}\n${p2}\n`);
+      }
+    });
+    try {
+      const res = await runStdioProcess(
+        testBin,
+        ["browse", "--session", "p3r-frame-s", "--data-dir", srv.dir, "stdio"],
+        { ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        [
+          JSON.stringify({ id: 1, argv: ["get", "title"] }),
+          JSON.stringify({ id: 2, argv: ["get", "url"] }),
+        ],
+      );
+      expect(res.code).toBe(0);
+      const replies = res.stdout
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(replies.length).toBe(2);
+      expect(replies[0]?.["ok"]).toBe(true);
+      expect(replies[1]?.["ok"]).toBe(true);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("P2-9: TS fallback redacts payload fields before serializing envelope so JSON stays valid", async () => {
+    const build = "p3r-redact";
+    const secret = 'tok","evil":"1';
+    const wsUrl = `ws://127.0.0.1:1/devtools/browser?k=${secret}`;
+    const dir = makeTempDir("ardia-p3r-redact-");
+    const browseDir = path.join(dir, "Browse");
+    fs.mkdirSync(browseDir, { mode: 0o700, recursive: true });
+    fs.chmodSync(dir, 0o700);
+    const seed = Buffer.from(`\0ws:ws://127.0.0.1:1/devtools/browser\0p3r-redact-s\0build:${build}`, "utf8");
+    const key = crypto.createHash("sha256").update(seed).digest("hex").slice(0, 24);
+    const sockPath = path.join(browseDir, `${key}.sock`);
+    const server = net.createServer((socket) => {
+      let sbuf = "";
+      socket.on("data", (chunk) => {
+        sbuf += chunk.toString("utf8");
+        for (;;) {
+          const nl = sbuf.indexOf("\n");
+          if (nl < 0) break;
+          const req = JSON.parse(sbuf.slice(0, nl)) as Record<string, unknown>;
+          sbuf = sbuf.slice(nl + 1);
+          socket.write(`${JSON.stringify({ req_id: req["req_id"], exit: 0, out: `leaked ${secret}\n`, err: "" })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(sockPath, () => {
+        fs.chmodSync(sockPath, 0o600);
+        resolve();
+      });
+    });
+    try {
+      const res = await runStdioProcess(
+        CORE,
+        ["browse", "--session", "p3r-redact-s", "--ws", wsUrl, "--data-dir", dir, "stdio"],
+        { ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        [JSON.stringify({ id: "r1", argv: ["get", "title"] })],
+      );
+      expect(res.code).toBe(0);
+      const reply = JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+      expect(reply["id"]).toBe("r1");
+      expect(reply["ok"]).toBe(true);
+      expect(reply["out"]).toBe("leaked ***\n");
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  test("P3-1: TS fallback defers automatic-session registry write on empty stdin", async () => {
+    const dir = makeTempDir("ardia-p3r-auto-");
+    const res = await runStdioProcess(
+      CORE,
+      ["browse", "--data-dir", dir, "stdio"],
+      { ARDIA_TELEMETRY: "off" },
+      [],
+    );
+    expect(res.code).toBe(0);
+    expect(fs.existsSync(path.join(dir, "Browse"))).toBe(false);
+  });
+
+  test("P3-4: scripts/build.sh rejects --out colliding with ardia-core or ardia-libc.so", () => {
+    for (const badName of ["ardia-core", "ardia-libc.so"]) {
+      const res = spawnSync("sh", [path.join(TS_DIR, "scripts", "build.sh"), "--out", `/tmp/p3r-collide/${badName}`], {
+        encoding: "utf8",
+      });
+      expect(res.status).toBe(64);
+      expect(res.stderr).toContain("collides with companion binary");
+    }
+  });
+});

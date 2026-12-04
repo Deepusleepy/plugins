@@ -1,5 +1,10 @@
 #include "thin_internal.h"
 
+static bool buf_eq_lit(const Buf *b, const char *lit) {
+  size_t n = strlen(lit);
+  return b->len == n && (n == 0 || (b->data != NULL && memcmp(b->data, lit, n) == 0));
+}
+
 void stdio_queue_err(Buf *stdout_out, const char *caller_id_json, int exit_val, const char *code, const char *msg) {
   buf_puts(stdout_out, "{\"id\":");
   buf_puts(stdout_out, caller_id_json != NULL ? caller_id_json : "null");
@@ -97,8 +102,7 @@ bool stdio_handle_input_line(
         }
         p.pos++;
         jp_ws(&p);
-        const char *k = key.data ? key.data : "";
-        if (strcmp(k, "cancel") == 0) {
+        if (buf_eq_lit(&key, "cancel")) {
           is_cancel = true;
           cancel_id.len = 0;
           size_t save = p.pos;
@@ -112,7 +116,7 @@ bool stdio_handle_input_line(
               goto cleanup;
             }
           }
-        } else if (strcmp(k, "id") == 0) {
+        } else if (buf_eq_lit(&key, "id")) {
           if (p.pos + 4 <= p.len && memcmp(p.s + p.pos, "null", 4) == 0) {
             p.pos += 4;
             has_id = false;
@@ -133,7 +137,7 @@ bool stdio_handle_input_line(
               has_id = true;
             }
           }
-        } else if (strcmp(k, "argv") == 0) {
+        } else if (buf_eq_lit(&key, "argv")) {
           argv_json.len = 0;
           stdio_argv_free(&parsed_argv);
           has_argv = false;
@@ -150,7 +154,7 @@ bool stdio_handle_input_line(
           } else {
             has_argv = true;
           }
-        } else if (strcmp(k, "stdin") == 0) {
+        } else if (buf_eq_lit(&key, "stdin")) {
           if (p.pos + 4 <= p.len && memcmp(p.s + p.pos, "null", 4) == 0) {
             p.pos += 4;
             has_stdin = false;
@@ -171,7 +175,7 @@ bool stdio_handle_input_line(
               has_stdin = true;
             }
           }
-        } else if (strcmp(k, "cwd") == 0) {
+        } else if (buf_eq_lit(&key, "cwd")) {
           if (p.pos + 4 <= p.len && memcmp(p.s + p.pos, "null", 4) == 0) {
             p.pos += 4;
             has_cwd = false;
@@ -192,18 +196,18 @@ bool stdio_handle_input_line(
               has_cwd = true;
             }
           }
-        } else if (strcmp(k, "json") == 0 || strcmp(k, "full") == 0 || strcmp(k, "no_changes") == 0 || strcmp(k, "no_text") == 0) {
+        } else if (buf_eq_lit(&key, "json") || buf_eq_lit(&key, "full") || buf_eq_lit(&key, "no_changes") || buf_eq_lit(&key, "no_text")) {
           if (p.pos + 4 <= p.len && memcmp(p.s + p.pos, "true", 4) == 0) {
             p.pos += 4;
-            if (strcmp(k, "json") == 0) opt_json = true;
-            else if (strcmp(k, "full") == 0) opt_full = true;
-            else if (strcmp(k, "no_changes") == 0) opt_no_changes = true;
+            if (buf_eq_lit(&key, "json")) opt_json = true;
+            else if (buf_eq_lit(&key, "full")) opt_full = true;
+            else if (buf_eq_lit(&key, "no_changes")) opt_no_changes = true;
             else opt_no_text = true;
           } else if (p.pos + 5 <= p.len && memcmp(p.s + p.pos, "false", 5) == 0) {
             p.pos += 5;
-            if (strcmp(k, "json") == 0) opt_json = false;
-            else if (strcmp(k, "full") == 0) opt_full = false;
-            else if (strcmp(k, "no_changes") == 0) opt_no_changes = false;
+            if (buf_eq_lit(&key, "json")) opt_json = false;
+            else if (buf_eq_lit(&key, "full")) opt_full = false;
+            else if (buf_eq_lit(&key, "no_changes")) opt_no_changes = false;
             else opt_no_text = false;
           } else if (!jp_skip(&p, 0)) {
             buf_free(&key);
@@ -485,8 +489,7 @@ int stdio_handle_daemon_line(
     }
     p.pos++;
     jp_ws(&p);
-    const char *k = key.data ? key.data : "";
-    if (strcmp(k, "req_id") == 0) {
+    if (buf_eq_lit(&key, "req_id")) {
       size_t s0 = 0, s1 = 0;
       bool is_flt = false;
       size_t save = p.pos;
@@ -505,7 +508,7 @@ int stdio_handle_daemon_line(
         }
       }
     } else {
-      if (strcmp(k, "busy_elsewhere") == 0) {
+      if (buf_eq_lit(&key, "busy_elsewhere")) {
         if (p.pos + 4 <= p.len && memcmp(p.s + p.pos, "true", 4) == 0) {
           p.pos += 4;
           busy_elsewhere = true;
@@ -514,7 +517,7 @@ int stdio_handle_daemon_line(
           buf_free(&rest_fields);
           return 0;
         }
-      } else if (strcmp(k, "exit") == 0) {
+      } else if (buf_eq_lit(&key, "exit")) {
         size_t s0 = 0, s1 = 0;
         bool is_flt = false;
         size_t save = p.pos;

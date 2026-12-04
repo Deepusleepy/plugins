@@ -203,6 +203,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
   bool stdin_oversized = false;
   bool daemon_dead = false;
   bool stdout_broken = false;
+  bool stdout_pressured = false;
   bool session_closing = false;
   int exit_code = 0;
 
@@ -294,12 +295,19 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
     int stdin_idx = -1;
     int stdout_idx = -1;
 
+    size_t stdout_queued = stdout_out.len - stdout_out_off;
+    if (!stdout_pressured && stdout_queued >= STDIO_STDOUT_HIGH_WATER) stdout_pressured = true;
+    else if (stdout_pressured && stdout_queued <= STDIO_STDOUT_LOW_WATER) stdout_pressured = false;
+
     if (sock_fd >= 0) {
-      sock_idx = (int)nfds;
-      pfds[nfds].fd = sock_fd;
-      pfds[nfds].events = POLLIN | (daemon_out_off < daemon_out.len ? POLLOUT : 0);
-      pfds[nfds].revents = 0;
-      nfds++;
+      short sev = (!stdout_pressured ? POLLIN : 0) | (daemon_out_off < daemon_out.len ? POLLOUT : 0);
+      if (sev != 0) {
+        sock_idx = (int)nfds;
+        pfds[nfds].fd = sock_fd;
+        pfds[nfds].events = sev;
+        pfds[nfds].revents = 0;
+        nfds++;
+      }
     }
     if (sp.active && sp.ready_r >= 0) {
       ready_idx = (int)nfds;
@@ -309,7 +317,7 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       nfds++;
     }
 
-    bool poll_stdin = !stdin_eof && (daemon_out.len - daemon_out_off) < MAX_REQUEST_BYTES && (stdout_out.len - stdout_out_off) < MAX_REQUEST_BYTES;
+    bool poll_stdin = !stdin_eof && !stdout_pressured && (daemon_out.len - daemon_out_off) < MAX_REQUEST_BYTES && stdout_queued < MAX_REQUEST_BYTES;
     if (poll_stdin) {
       stdin_idx = (int)nfds;
       pfds[nfds].fd = STDIN_FILENO;
@@ -401,14 +409,14 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       }
     }
 
-    if (sock_idx >= 0 && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (sock_idx >= 0 && !stdout_pressured && (pfds[sock_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
       char rbuf[65536];
       for (;;) {
         ssize_t r = read(sock_fd, rbuf, sizeof(rbuf));
         if (r > 0) {
           buf_put(&daemon_in, rbuf, (size_t)r);
-          if (daemon_in.oom || daemon_in.len > MAX_RESPONSE_BYTES) {
-            stdio_fail_all_slots(slots, &in_flight, &stdout_out, "answer_too_large", "the daemon's answer was too large");
+          if (daemon_in.oom) {
+            stdio_fail_all_slots(slots, &in_flight, &stdout_out, "internal_error", "out of memory");
             daemon_dead = true;
             exit_code = 1;
             break;
@@ -417,9 +425,20 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
             char *nl = memchr(daemon_in.data + daemon_scan_off, '\n', daemon_in.len - daemon_scan_off);
             if (nl == NULL) {
               daemon_scan_off = daemon_in.len;
+              if (daemon_in.len > MAX_RESPONSE_BYTES) {
+                stdio_fail_all_slots(slots, &in_flight, &stdout_out, "answer_too_large", "the daemon's answer was too large");
+                daemon_dead = true;
+                exit_code = 1;
+              }
               break;
             }
             size_t line_len = (size_t)(nl - daemon_in.data);
+            if (line_len > MAX_RESPONSE_BYTES) {
+              stdio_fail_all_slots(slots, &in_flight, &stdout_out, "answer_too_large", "the daemon's answer was too large");
+              daemon_dead = true;
+              exit_code = 1;
+              break;
+            }
             bool closed_session = false;
             int res = stdio_handle_daemon_line(daemon_in.data, line_len, slots, &in_flight, &stdout_out, &closed_session);
             if (res <= 0) {
@@ -448,6 +467,10 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
             }
           }
           if (daemon_dead || sock_fd < 0) break;
+          if ((stdout_out.len - stdout_out_off) >= STDIO_STDOUT_HIGH_WATER) {
+            stdout_pressured = true;
+            break;
+          }
           continue;
         }
         if (r == 0) {
@@ -469,7 +492,9 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
       }
     }
 
-    if (stdin_idx >= 0 && !daemon_dead && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (stdin_idx >= 0 && !daemon_dead && (pfds[stdin_idx].revents & POLLNVAL)) {
+      stdin_eof = true;
+    } else if (stdin_idx >= 0 && !daemon_dead && (pfds[stdin_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
       char sbuf[16384];
       ssize_t r = read(STDIN_FILENO, sbuf, sizeof(sbuf));
       if (r > 0) {
@@ -515,8 +540,12 @@ int run_stdio_coprocess(int sock_fd, const StdioConfig *cfg) {
 
   stdio_spawn_reset(&sp);
   if (exit_code != 130 && !stdout_broken && stdout_out_off < stdout_out.len) {
-    if (!stdio_flush_stdout_remaining(&stdout_out, &stdout_out_off) && exit_code == 0) exit_code = 1;
+    if (!stdio_flush_stdout_remaining(&stdout_out, &stdout_out_off)) {
+      if (g_interrupted) exit_code = 130;
+      else if (exit_code == 0) exit_code = 1;
+    }
   }
+  if (g_interrupted) exit_code = 130;
   for (size_t i = 0; i < STDIO_MAX_INFLIGHT; i++) {
     if (slots[i].active) {
       free(slots[i].pending_wire);

@@ -702,8 +702,27 @@ export class Daemon {
       },
     };
     this.persistentSockets.add(entry);
+    const MAX_PERSISTENT_OUT_BYTES = 8 * 1024 * 1024;
+    const RESUME_PERSISTENT_OUT_BYTES = 2 * 1024 * 1024;
+    let queuedWriteBytes = 0;
+    let readPaused = false;
     const writeSerialized = (encoded: Buffer): Promise<void> => {
-      const writing = writeChain.then(() => (closed ? undefined : writeAnswer(socket, encoded)));
+      if (closed) return Promise.resolve();
+      queuedWriteBytes += encoded.length;
+      if (!readPaused && queuedWriteBytes >= MAX_PERSISTENT_OUT_BYTES) {
+        readPaused = true;
+        socket.pause();
+      }
+      const writing = writeChain
+        .then(() => (closed ? undefined : writeAnswer(socket, encoded)))
+        .finally(() => {
+          queuedWriteBytes = Math.max(0, queuedWriteBytes - encoded.length);
+          if (!closed && readPaused && queuedWriteBytes <= RESUME_PERSISTENT_OUT_BYTES) {
+            readPaused = false;
+            socket.resume();
+            drainBuffer();
+          }
+        });
       writeChain = writing.catch(() => undefined);
       return writing;
     };
@@ -782,7 +801,7 @@ export class Daemon {
       });
     };
     const drainBuffer = () => {
-      while (!closed) {
+      while (!closed && !readPaused) {
         const nl = buffer.indexOf(0x0a);
         if (nl < 0) {
           if (buffer.length >= MAX_REQUEST) {

@@ -281,7 +281,7 @@ int main(int argc, char **argv) {
   bool star_ok = prompt_allowed();
 
   if (strcmp(cmd, "stdio") == 0) {
-    if (cmd_len > 1) fallback_exec(core_path, argv);
+    if (cmd_len > 1 || is_auto) fallback_exec(core_path, argv);
     Buf static_opts;
     Buf env_inner;
     buf_init(&static_opts);

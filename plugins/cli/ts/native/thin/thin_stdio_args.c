@@ -274,7 +274,7 @@ static bool stdio_read_file_bounded(const char *raw_path, const char *req_cwd, B
     *err_out = ENOMEM;
     return false;
   }
-  int fd = open(path_buf.data, O_RDONLY | O_CLOEXEC);
+  int fd = open(path_buf.data, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   buf_free(&path_buf);
   if (fd < 0) {
     *err_out = errno;
@@ -286,8 +286,8 @@ static bool stdio_read_file_bounded(const char *raw_path, const char *req_cwd, B
     close(fd);
     return false;
   }
-  if (S_ISDIR(st.st_mode)) {
-    *err_out = EISDIR;
+  if (!S_ISREG(st.st_mode)) {
+    *err_out = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
     close(fd);
     return false;
   }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { interrupted, interruptSubscription } from "../control.ts";
-import { redactJson, type Secrets } from "../redact.ts";
+import { redact, type Secrets } from "../redact.ts";
 import { routedCaller } from "../routed.ts";
 import { type Call, shareable } from "../telemetry.ts";
 import type { Found } from "./args.ts";
@@ -24,7 +24,7 @@ const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR"]);
 const UNSUPPORTED_COMMANDS = new Set(["stdio", "mcp", "daemon", "batch", "install", "update", "cdp", "auth", "doctor", "env", "sessions", "session", "skill"]);
 
 type CallerId = string | number;
-type Slot = { reqId: number; callerId: CallerId; key: string };
+type Slot = { reqId: number; callerId: CallerId; key: string; isClose: boolean; link: Link };
 
 function idKey(id: CallerId): string {
   return typeof id === "string" ? `s:${id}` : `n:${id}`;
@@ -63,12 +63,23 @@ class StdoutWriter {
     return this.pressured;
   }
 
+  private redactValue(value: unknown): unknown {
+    if (typeof value === "string") return redact(this.secrets.redact(value));
+    if (Array.isArray(value)) return value.map((item) => this.redactValue(item));
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = this.redactValue(v);
+      return out;
+    }
+    return value;
+  }
+
   writeLine(obj: Record<string, unknown>): void {
     if (this.broken) return;
     const { id, ...rest } = obj;
-    const safeRest = redactJson(this.secrets.redact(JSON.stringify(rest)));
-    const idField = `"id":${JSON.stringify(id ?? null)}`;
-    const text = safeRest.length > 2 ? `{${idField},${safeRest.slice(1)}\n` : `{${idField}}\n`;
+    const safeRest: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rest)) safeRest[k] = this.redactValue(v);
+    const text = `${JSON.stringify({ id: id ?? null, ...safeRest })}\n`;
     const buf = Buffer.from(text, "utf8");
     if (this.draining || this.queue.length > 0) {
       this.queue.push(buf);
@@ -270,12 +281,18 @@ function readScriptFileBounded(rawPath: string, reqCwd: string): string {
   const resolved = path.isAbsolute(expanded)
     ? expanded
     : `${reqCwd.endsWith("/") ? reqCwd : `${reqCwd}/`}${expanded}`;
-  const fd = fs.openSync(resolved, "r");
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(resolved, openFlags);
   try {
     const stat = fs.fstatSync(fd);
     if (stat.isDirectory()) {
       const err = new Error("Is a directory") as NodeJS.ErrnoException;
       err.code = "EISDIR";
+      throw err;
+    }
+    if (!stat.isFile()) {
+      const err = new Error("Not a regular file") as NodeJS.ErrnoException;
+      err.code = "EINVAL";
       throw err;
     }
     const maxBytes = MAX_SCRIPT_SOURCE * 4 + 16;
@@ -352,7 +369,7 @@ function resolveStdioScriptStdin(args: string[], reqCwd: string): string {
 
 export async function runStdio(found: Found, secrets: Secrets, call: Call, python: string | null): Promise<number> {
   const sessionInfo = await openPersistentSession(found, secrets, call, python);
-  const { options: baseOptions, session, isAuto } = sessionInfo;
+  const { options: baseOptions } = sessionInfo;
   const envObj: Record<string, unknown> = {};
   for (const [k, v] of agentEnv()) envObj[k] = v;
   const callerRaw = routedCaller();
@@ -361,10 +378,11 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
 
   let link: Link | null = null;
   let linkPromise: Promise<Link> | null = null;
+  const activeLinks = new Set<Link>();
 
   const inFlight = new Map<number, Slot>();
   const byCallerKey = new Map<string, number>();
-  const preparingByKey = new Map<string, { cancelled: boolean }>();
+  const preparingByKey = new Map<string, { cancelled: boolean; cancel: () => void }>();
   let nextReqId = 1;
   let nextAutoId = 1;
   let preparing = 0;
@@ -375,7 +393,6 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
   let exitCode = 0;
 
   const stdinReader = new ChunkLineReader(MAX_LINE);
-  const daemonReader = new ChunkLineReader(MAX_RESPONSE);
 
   let resolveDone!: (code: number) => void;
   const donePromise = new Promise<number>((resolve) => {
@@ -392,10 +409,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       if (finishing) return;
       if (paused) {
         process.stdin.pause();
-        link?.pause();
+        for (const item of activeLinks) item.pause();
       } else {
         if (!stdinEnded) process.stdin.resume();
-        link?.resume();
+        for (const item of activeLinks) item.resume();
       }
     },
   );
@@ -412,6 +429,25 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     byCallerKey.clear();
   };
 
+  const failLinkInFlight = (target: Link, code: string, error: string): number => {
+    let count = 0;
+    for (const [reqId, slot] of inFlight) {
+      if (slot.link !== target) continue;
+      inFlight.delete(reqId);
+      byCallerKey.delete(slot.key);
+      writer.writeLine({ id: slot.callerId, ok: false, exit: 1, code, error });
+      count += 1;
+    }
+    return count;
+  };
+
+  const hasInFlightOn = (target: Link): boolean => {
+    for (const slot of inFlight.values()) {
+      if (slot.link === target) return true;
+    }
+    return false;
+  };
+
   const finish = async (code: number) => {
     if (finishing) {
       if (code === 130) {
@@ -426,7 +462,10 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     process.stdin.removeListener("data", onStdinData);
     process.stdin.removeListener("end", onStdinEnd);
     process.stdin.removeListener("error", onStdinEnd);
-    if (link !== null) link.destroy();
+    for (const prep of preparingByKey.values()) prep.cancel();
+    for (const item of activeLinks) item.destroy();
+    activeLinks.clear();
+    link = null;
     const flushed = exitCode === 130 ? true : await writer.flush();
     onInterrupt(undefined);
     writer.dispose();
@@ -440,6 +479,28 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
 
   const attachLink = (opened: Link) => {
     link = opened;
+    activeLinks.add(opened);
+    const daemonReader = new ChunkLineReader(MAX_RESPONSE);
+    let retired = false;
+    const disposeLink = () => {
+      opened.onChunk = undefined;
+      opened.onEnd = undefined;
+      opened.destroy();
+      activeLinks.delete(opened);
+      daemonReader.finish();
+      if (link === opened) {
+        link = null;
+        linkPromise = null;
+      }
+    };
+    const retireLink = () => {
+      retired = true;
+      if (link === opened) {
+        link = null;
+        linkPromise = null;
+      }
+      if (!hasInFlightOn(opened)) disposeLink();
+    };
     if (writer.isPressured) opened.pause();
     opened.onChunk = (chunk: Uint8Array) => {
       if (finishing) return;
@@ -494,25 +555,30 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
           if (k !== "req_id" && !(busyElsewhere && (k === "exit" || k === "code"))) outObj[k] = v;
         }
         writer.writeLine(outObj);
+        if ((slot.isClose && exitVal === 0) || reply["code"] === "session_closing") {
+          retireLink();
+        } else if (retired && !hasInFlightOn(opened)) {
+          disposeLink();
+        }
         maybeDrainComplete();
       }
     };
     opened.onEnd = () => {
       if (finishing) return;
-      if (inFlight.size === 0 && !stdinEnded) {
-        opened.onChunk = undefined;
-        opened.onEnd = undefined;
-        opened.destroy();
-        daemonReader.finish();
-        if (link === opened) {
-          link = null;
-          linkPromise = null;
-        }
+      if (retired) {
+        failLinkInFlight(opened, "daemon_gone", "the browse daemon disconnected");
+        disposeLink();
+        maybeDrainComplete();
+        return;
+      }
+      if (!hasInFlightOn(opened) && !stdinEnded) {
+        disposeLink();
         return;
       }
       daemonClosed = true;
-      const hadInFlight = inFlight.size > 0;
-      failAllInFlight("daemon_gone", "the browse daemon disconnected");
+      const hadInFlight = failLinkInFlight(opened, "daemon_gone", "the browse daemon disconnected") > 0;
+      disposeLink();
+      if (inFlight.size > 0) failAllInFlight("daemon_gone", "the browse daemon disconnected");
       void finish(hadInFlight || !stdinEnded ? 1 : 0);
     };
   };
@@ -547,12 +613,13 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     const key = idKey(cancelId);
     const prep = preparingByKey.get(key);
     if (prep !== undefined) {
-      prep.cancelled = true;
+      prep.cancel();
       return;
     }
     const targetReq = byCallerKey.get(key);
-    if (targetReq !== undefined && link !== null) {
-      link.send(Buffer.from(`${JSON.stringify({ cancel: targetReq })}\n`, "utf8"));
+    const slot = targetReq !== undefined ? inFlight.get(targetReq) : undefined;
+    if (slot !== undefined) {
+      slot.link.send(Buffer.from(`${JSON.stringify({ cancel: slot.reqId })}\n`, "utf8"));
     }
   };
 
@@ -571,7 +638,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     let argvRaw: unknown;
     let reqStdin: string | null = null;
     let reqCwd = process.cwd();
-    const reqOptions: Record<string, unknown> = { ...baseOptions, _session: session };
+    const reqOptions: Record<string, unknown> = { ...baseOptions };
 
     if (Array.isArray(parsed)) {
       argvRaw = parsed;
@@ -653,15 +720,36 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
       }
     }
 
-    const prepState = { cancelled: false };
+    const isClose = argv[0] === "close" || argv[0] === "quit" || argv[0] === "exit";
+    let triggerCancel!: () => void;
+    const cancelPromise = new Promise<void>((resolve) => {
+      triggerCancel = resolve;
+    });
+    const prepState = {
+      cancelled: false,
+      cancel: () => {
+        if (prepState.cancelled) return;
+        prepState.cancelled = true;
+        triggerCancel();
+      },
+    };
     preparingByKey.set(key, prepState);
     const sendTask = async (): Promise<void> => {
       let activeLink: Link | null = null;
       try {
         while (!finishing && !daemonClosed && !prepState.cancelled) {
-          const candidate = await ensureConnected();
-          if (link === candidate) {
-            activeLink = candidate;
+          const connectAttempt = ensureConnected().then(
+            (candidate) => ({ kind: "link" as const, candidate }),
+            (error: unknown) => ({ kind: "error" as const, error }),
+          );
+          const outcome = await Promise.race([
+            connectAttempt,
+            cancelPromise.then(() => ({ kind: "cancelled" as const })),
+          ]);
+          if (outcome.kind === "cancelled" || prepState.cancelled) break;
+          if (outcome.kind === "error") throw outcome.error;
+          if (link === outcome.candidate) {
+            activeLink = outcome.candidate;
             break;
           }
         }
@@ -693,6 +781,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         return;
       }
 
+      reqOptions["_session"] = sessionInfo.session();
       const reqId = nextReqId++;
       const wire: Record<string, unknown> = {
         keep_alive: true,
@@ -705,14 +794,14 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
         telemetry: tel,
         caller: callerObj,
       };
-      if (isAuto) wire["thin_auto"] = true;
+      if (sessionInfo.isAuto()) wire["thin_auto"] = true;
       const wireBuf = Buffer.from(`${JSON.stringify(wire)}\n`, "utf8");
       if (wireBuf.length > MAX_REQUEST) {
         emitUsageError(effectiveId, "request exceeds maximum wire size");
         return;
       }
 
-      inFlight.set(reqId, { reqId, callerId: effectiveId, key });
+      inFlight.set(reqId, { reqId, callerId: effectiveId, key, isClose, link: activeLink });
       byCallerKey.set(key, reqId);
       dispatchedCount += 1;
       activeLink.send(wireBuf);

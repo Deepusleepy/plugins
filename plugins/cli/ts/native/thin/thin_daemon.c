@@ -19,6 +19,9 @@ static bool make_pipe_cloexec(int p[2]) {
 }
 
 static void close_fds_from(int min_fd) {
+#if defined(__linux__) && defined(SYS_close_range)
+  if (syscall(SYS_close_range, (unsigned int)min_fd, ~0U, 0) == 0) return;
+#endif
 #if defined(__APPLE__)
   const char *fd_dir = "/dev/fd";
 #else
@@ -48,12 +51,11 @@ static void close_fds_from(int min_fd) {
   }
   long limit = 4096;
   struct rlimit rl;
-  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < 65536) {
-    limit = (long)rl.rlim_cur;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > 0) {
+    limit = rl.rlim_cur > 65536 ? 65536 : (long)rl.rlim_cur;
   } else {
     long sc = sysconf(_SC_OPEN_MAX);
-    if (sc > 0 && sc < 65536) limit = sc;
-    else limit = 65536;
+    if (sc > 0) limit = sc > 65536 ? 65536 : sc;
   }
   for (int fd = min_fd; fd < limit; fd++) close(fd);
 }
@@ -184,7 +186,7 @@ int launch_daemon_process(
   }
   struct stat lst;
   uid_t me = geteuid();
-  if (log_fd < 0 || fstat(log_fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_uid != me) {
+  if (log_fd < 0 || fstat(log_fd, &lst) != 0 || !S_ISREG(lst.st_mode) || lst.st_uid != me || lst.st_nlink != 1) {
     if (log_fd >= 0) close(log_fd);
     buf_free(&cfg);
     return -1;
@@ -249,7 +251,35 @@ int launch_daemon_process(
   close(ready_p[1]);
   close(log_fd);
   int first_st = 0;
-  while (waitpid(first, &first_st, 0) < 0 && errno == EINTR) {}
+  bool first_reaped = false;
+  for (;;) {
+    pid_t wp = waitpid(first, &first_st, WNOHANG);
+    if (wp == first) {
+      first_reaped = true;
+      break;
+    }
+    if (wp < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    int64_t left = deadline - now_ms();
+    if (left <= 0 || g_interrupted) {
+      (void)kill(first, SIGKILL);
+      while (waitpid(first, &first_st, 0) < 0 && errno == EINTR) {}
+      if (left <= 0 && timed_out_out) *timed_out_out = true;
+      close(stdin_p[1]);
+      close(ready_p[0]);
+      buf_free(&cfg);
+      return -1;
+    }
+    poll(NULL, 0, left > 5 ? 5 : (int)left);
+  }
+  if (!first_reaped || !WIFEXITED(first_st) || WEXITSTATUS(first_st) != 0) {
+    close(stdin_p[1]);
+    close(ready_p[0]);
+    buf_free(&cfg);
+    return -1;
+  }
   bool write_timed_out = false;
   (void)write_all_deadline(stdin_p[1], cfg.data, cfg.len, deadline, &write_timed_out);
   close(stdin_p[1]);
