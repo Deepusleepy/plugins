@@ -15,6 +15,7 @@ export const WORLD_NAME = "ardia-browse";
 export const LIVE_WAIT = 0.5;
 export const CRASH_PROBE = 5.0;
 export const BUSY_PROBE = 3.0;
+export const DIALOG_ENABLE_WAIT = 1.5;
 export const BUSY_MEMORY = 120.0;
 export const HIDDEN_TAB =
   "[{tab}] is a background tab, and this Ardia doesn't deliver mouse or keyboard input to background tabs. use: ardia browse tab {tab} --show (or open <url> --show)";
@@ -121,6 +122,7 @@ export class Page {
   readonly oopifs = new Map<string, oopif.Oopif>();
   readonly lifecycle = new Map<string, Lifecycle>();
   dialog: Json | null = null;
+  dialogEvents = 0;
   readonly console = new Ring(CONSOLE_LIMIT);
   readonly errors = new Ring(ERROR_LIMIT);
   readonly network = new NetworkLog();
@@ -143,6 +145,9 @@ export class Page {
   fileChooserOpened: ((params: Json, session: string | null) => void) | null = null;
   crashed = false;
   needsEnable = false;
+  dialogAttach = false;
+  enableBlocked = false;
+  dialogEnabled: string | null = null;
   awake = false;
   unansweredAt = 0;
   private framesFreshUntil = 0;
@@ -230,6 +235,11 @@ export class Page {
   async enablePage(): Promise<void> {
     const pending = this.attaching;
     this.needsEnable = true;
+    this.enableBlocked = false;
+    if (this.dialogAttach) {
+      await this.enableForDialog(pending);
+      return;
+    }
     await this.send("Page.enable");
     await this.send("Page.setLifecycleEventsEnabled", { enabled: true });
     await oopif.autoAttach(this, this.session);
@@ -248,6 +258,19 @@ export class Page {
     }
     this.input.bind(viewport);
     this.needsEnable = false;
+  }
+
+  private async enableForDialog(pending: string | null): Promise<void> {
+    this.unansweredAt = 0;
+    try {
+      await this.send("Page.enable", null, { timeout: DIALOG_ENABLE_WAIT });
+    } catch (error) {
+      if (!(error instanceof PageBusy)) throw error;
+      this.enableBlocked = true;
+      flag("dialog_enable_blocked", true);
+    }
+    if (pending !== null) this.publish(pending);
+    this.dialogEnabled = this.sessionId;
   }
 
   async stillBusy(method: string): Promise<void> {
@@ -730,8 +753,17 @@ export class Page {
 
   async enableNetwork(again = false): Promise<void> {
     if (this.networkOn && !again) return;
+    if (this.networkWatched && !this.networkOn && !again) {
+      try {
+        await this.send("Network.disable");
+      } catch (error) {
+        if (!quiet(error)) throw error;
+      }
+      this.networkWatched = false;
+    }
     await this.send("Network.enable", { maxTotalBufferSize: 50 * 1024 * 1024, maxResourceBufferSize: 10 * 1024 * 1024 });
     this.networkOn = true;
+    this.networkWatched = false;
   }
 
   onChildEvent(session: string, method: string, params: Json): void {
@@ -806,11 +838,13 @@ export class Page {
       this.frames.delete(frameId);
       this.worlds.delete(frameId);
     } else if (method === "Page.javascriptDialogOpening") {
+      this.dialogEvents += 1;
       this.dialog = { ...params };
       if (this.state.autoDialog && (params["type"] === "alert" || params["type"] === "beforeunload")) {
         this.send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
       }
     } else if (method === "Page.javascriptDialogClosed") {
+      this.dialogEvents += 1;
       this.dialog = null;
     } else if (method === "Input.dragIntercepted") {
       const waiter = this.dragIntercepted;

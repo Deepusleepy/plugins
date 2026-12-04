@@ -591,7 +591,7 @@ async function cmdMouse(ctx: Ctx, argv: string[]): Promise<Result> {
     const run = action === "down" ? () => mouse.down(button) : () => mouse.up(button);
     const [x, y] = mouse.position;
     const over = await overFrame(page, x, y);
-    await expectInput(page, page.mainFrame, () => input.gesture(`mouse ${action}`, run, { keepHeld: true }), over ? {} : { [action === "down" ? "mousedown|pointerdown" : "mouseup|pointerup"]: 1 }, `The mouse ${action}`);
+    await expectInput(page, page.mainFrame, () => input.gesture(`mouse ${action}`, run, { keepHeld: true }), over ? {} : { [action === "down" ? "mousedown|pointerdown" : "mouseup|pointerup|pointercancel"]: 1 }, `The mouse ${action}`);
     return new Result({ [action]: true });
   }
   if (action === "wheel") {

@@ -1197,6 +1197,7 @@ export class Daemon {
   private async closeTabs(tally: { closed: number; kept: string[] }, cancellable = false): Promise<void> {
     if (currentSignal()?.aborted) return;
     const state = this.state;
+    state.adoptHandedOffTabs(true);
     const leftovers = state.instance !== null && state.registry.temporaries(state.instance).length > 0;
     if ((state.opened.size === 0 && !leftovers && !state.ownsSessionTabs()) || state.lost) return;
     try {
@@ -1215,9 +1216,11 @@ export class Daemon {
           state.forgetTarget(targetId);
           continue;
         }
-        if (!registry.reserveClose(instance, targetId)) {
-          const users = registry.others(instance)[1].get(targetId) ?? ["another session"];
+        const outcome = registry.reserveCloseOrHandoff(instance, targetId);
+        if (!outcome.reserved) {
+          const users = outcome.users.length > 0 ? outcome.users : (registry.others(instance)[1].get(targetId) ?? ["another session"]);
           tally.kept.push(`[${state.tabId(targetId)}], which session ${users.join(", ")} uses`);
+          state.dropRecorded(state.appTabs.get(targetId));
           state.forgetTarget(targetId);
           continue;
         }

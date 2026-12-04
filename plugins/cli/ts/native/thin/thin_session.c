@@ -11,7 +11,7 @@ static bool is_wrapper_name(const char *name) {
     "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh",
     "pwsh", "env", "timeout", "gtimeout", "nohup", "nice", "xargs", "time", "sudo", "doas",
     "login", "script", "caffeinate", "stdbuf", "unbuffer", "direnv", "mise", "asdf", "rtx",
-    "chronic", "flock",
+    "rtk", "chronic", "flock", "python", "python3", "uv", "sandbox-exec",
   };
   const char *base = base_name_strip_dash(name);
   if (strncasecmp(base, "ardia", 5) == 0) return true;
@@ -321,10 +321,9 @@ bool derive_auto_session(const char *cwd, char out[32]) {
       found = true;
       break;
     }
-    if (row.ppid == pid) return false;
+    if (row.ppid == pid) break;
     pid = row.ppid;
   }
-  if (!found) return false;
   char wt[PATH_MAX];
   if (!compute_worktree_root(cwd, wt)) return false;
 
@@ -370,14 +369,16 @@ bool derive_auto_session(const char *cwd, char out[32]) {
 
   Buf seed;
   buf_init(&seed);
-  char pid_str[32];
-  snprintf(pid_str, sizeof(pid_str), "%d", row.pid);
-  buf_puts(&seed, pid_str);
-  buf_putc(&seed, '\0');
-  buf_puts(&seed, row.started);
-  buf_putc(&seed, '\0');
-  buf_puts(&seed, base_name_strip_dash(row.name));
-  buf_putc(&seed, '\0');
+  if (found) {
+    char pid_str[32];
+    snprintf(pid_str, sizeof(pid_str), "%d", row.pid);
+    buf_puts(&seed, pid_str);
+    buf_putc(&seed, '\0');
+    buf_puts(&seed, row.started);
+    buf_putc(&seed, '\0');
+    buf_puts(&seed, base_name_strip_dash(row.name));
+    buf_putc(&seed, '\0');
+  }
   buf_puts(&seed, wt);
   if (salt[0] != '\0') {
     buf_putc(&seed, '\0');

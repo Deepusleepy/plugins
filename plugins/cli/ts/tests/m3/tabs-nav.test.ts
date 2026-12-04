@@ -146,7 +146,7 @@ describe("dialog review fixes", () => {
       return metrics.values.get("dialog_dismissed_after_failure");
     });
     expect(flags).toBeUndefined();
-    expect(page.dialog).not.toBeNull();
+    expect(page.dialog).toBeNull();
     let first = true;
     const once = new FakeBrowser((method) => {
       if (method === "Page.handleJavaScriptDialog" && first) {

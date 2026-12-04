@@ -488,6 +488,7 @@ export class State extends Refs implements temptabs.TempTabState {
       const known = run !== "";
       const owned = this.registry.sessionTabs();
       const put = new Map<string, { run: string; target: string }>();
+      const drop: string[] = [];
       let readopted = false;
       for (const [target, app] of paired) {
         const entry = owned.get(app);
@@ -496,21 +497,25 @@ export class State extends Refs implements temptabs.TempTabState {
           if (ours && known && (entry === undefined || entry.target !== target || entry.run !== run)) put.set(app, { run, target });
           else if (ours && entry?.target === target) this.persisted.add(target);
         } else if (entry !== undefined && (entry.target === target || (known && entry.run !== run))) {
+          if (!this.registry.readoptOwned(this.instance, target, app)) {
+            drop.push(app);
+            continue;
+          }
           this.opened.add(target);
           this.created.add(target);
-          this.registry.noteOpened(this.instance, target);
           if (known) put.set(app, { run, target });
           else this.persisted.add(target);
           readopted = true;
         }
       }
       if (!known) {
+        if (drop.length > 0) this.registry.updateSessionTabs(new Map(), drop);
         if (readopted) flag("tab_readopted_after_restart", true);
         return;
       }
       const stale = owned.size + put.size >= MAX_SESSION_TABS ? Number.POSITIVE_INFINITY : wallSeconds() - TOUCH_AFTER;
       const touch = present === null ? [] : [...owned].filter(([app, entry]) => present.has(app) && !put.has(app) && entry.at < stale).map(([app]) => app);
-      this.registry.updateSessionTabs(put, [], touch);
+      this.registry.updateSessionTabs(put, drop, touch);
       for (const entry of put.values()) this.persisted.add(entry.target);
       if (readopted) flag("tab_readopted_after_restart", true);
     } catch {}
@@ -572,7 +577,13 @@ export class State extends Refs implements temptabs.TempTabState {
     if (this.needsPairingBeforeClose()) await appTabMap(this, CLOSE_PAIR_TIMEOUT).catch(() => undefined);
   }
 
+  adoptHandedOffTabs(closing = false): void {
+    if (this.instance === null) return;
+    for (const targetId of this.registry.adoptOwned(this.instance, closing)) this.opened.add(targetId);
+  }
+
   async readoptOpenedTabs(): Promise<void> {
+    this.adoptHandedOffTabs();
     if (this.ownsSessionTabs()) await appTabMap(this).catch(() => undefined);
   }
 
@@ -662,7 +673,7 @@ export class State extends Refs implements temptabs.TempTabState {
     this.usedAt.set(targetId, monotonic());
   }
 
-  async page(target: string | null = null): Promise<Page> {
+  async page(target: string | null = null, forDialog = false): Promise<Page> {
     await this.connect();
     const started = clock();
     const scoped = target ?? targetScope.getStore() ?? null;
@@ -684,7 +695,7 @@ export class State extends Refs implements temptabs.TempTabState {
       await this.refreshTargets();
       if (!this.targetInfos.has(targetId)) {
         this.forgetTarget(targetId);
-        if (!explicit && targetId === this.lostTab?.target) return this.page();
+        if (!explicit && targetId === this.lostTab?.target) return this.page(target, forDialog);
         throw new BrowseError("That tab was closed", { targetId }, "tab_gone");
       }
     }
@@ -694,11 +705,19 @@ export class State extends Refs implements temptabs.TempTabState {
       page = new Page(this, targetId);
       this.pages.set(targetId, page);
     }
-    if (this.attachesInFlight.has(page) || !this.attachedFully(page)) {
-      const before = page.attaches;
-      if ((await this.attachShared(page)) || before > 0) flag("reattached_after_detach", true);
+    const attached = page;
+    const attachesBefore = attached.attaches;
+    attached.dialogAttach = forDialog;
+    try {
+      if (this.attachesInFlight.has(attached) || !this.attachedFully(attached)) {
+        if ((await this.attachShared(attached)) || attachesBefore > 0) flag("reattached_after_detach", true);
+      }
+      const justAttached = attached.attaches !== attachesBefore;
+      const dialogReady = forDialog && attached.sessionId !== null && attached.dialogEnabled === attached.sessionId && (justAttached || !attached.enableBlocked);
+      if (attached.needsEnable && !attached.crashed && !dialogReady) await attached.enablePage();
+    } finally {
+      attached.dialogAttach = false;
     }
-    if (page.needsEnable && !page.crashed) await page.enablePage();
     this.hadTab = true;
     spent("attach_ms", started);
     return page;
@@ -965,6 +984,7 @@ export class State extends Refs implements temptabs.TempTabState {
   }
 
   describeTabs(appTabs: ReadonlyMap<string, string> | null = null): TabRow[] {
+    this.adoptHandedOffTabs();
     const [openedElsewhere, usedElsewhere] = this.registry.others(this.instance);
     const hidden = this.registry.hidden(this.instance);
     if (this.current !== null) hidden.delete(this.current);
