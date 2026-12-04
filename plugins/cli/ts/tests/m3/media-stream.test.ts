@@ -219,7 +219,7 @@ describe("screenshot, pdf, diff, highlight", () => {
     shot = blue;
     expect((await cmdScreenshot(ctx, ["c.png", "--if-changed"])).text).toBe("✓ Screenshot saved to c.png");
     expect(browser.sent.filter((entry) => entry.method === "Page.captureScreenshot").map((entry) => entry.params)).toEqual(Array(3).fill({ format: "png", fromSurface: true }));
-    await expect(cmdScreenshot(ctx, ["--screenshot-format", "gif"])).rejects.toThrow("--screenshot-format takes png or jpeg");
+    await expect(cmdScreenshot(ctx, ["--screenshot-format", "gif"])).rejects.toThrow("--screenshot-format takes png, jpeg or webp");
     await expect(cmdScreenshot(ctx, ["--annotate", "--screenshot-format", "jpg"])).rejects.toThrow("--annotate draws on a PNG; drop --screenshot-format jpeg");
   });
 

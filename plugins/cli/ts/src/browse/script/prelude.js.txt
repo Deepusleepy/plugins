@@ -851,7 +851,7 @@
       url: urlValue,
       title: () => pBrowse("get", "title").then(data("title")),
       snapshot: (options) => pBrowse("snapshot", ...(typeof options === "string" || Array.isArray(options) ? words(options)
-        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all" }))).then(text),
+        : flags(options, { interactive: "-i", compact: "-c", depth: "-d", selector: "-s", urls: "-u", diff: "--diff", all: "--all", fold: "--fold" }))).then(text),
       links: (pattern) => pBrowse("read", "--links", pattern == null ? "" : String(pattern), "--list").then(data("links"),
         (error) => { if (error.code === "no_links") return []; throw error; }),
       wait: pWait,
@@ -1144,7 +1144,7 @@
         options = typeof options === "string" ? { out: options } : plainObject(options) ? options : {};
         const region = Array.isArray(options.region) ? options.region.join(",") : plainObject(options.region) ? [options.region.x, options.region.y, options.region.width, options.region.height].join(",") : options.region;
         const given = { ...options, region, out: options.out ?? options.path, full: options.full ?? options.fullPage };
-        const answer = await pBrowse("screenshot", ...flags(given, { selector: "-s", full: "--full", out: "--out", annotate: "--annotate", marks: "--marks", region: "--region", scale: "--scale", withSnapshot: "--with-snapshot" }));
+        const answer = await pBrowse("screenshot", ...flags(given, { selector: "-s", full: "--full", out: "--out", annotate: "--annotate", marks: "--marks", region: "--region", scale: "--scale", withSnapshot: "--with-snapshot", format: "--screenshot-format", quality: "--screenshot-quality" }));
         if (options.inline === true) await display(answer.data);
         return answer.data;
       },
@@ -1428,6 +1428,7 @@
       selector: given.selector,
       urls: given.urls,
       all: given.all,
+      fold: given.fold,
     };
     const tree = await targetPage.snapshot(snapArg);
     const boundId = pageTargetIds.get(targetPage);

@@ -43,6 +43,7 @@ const FLAGS = {
   "--no-modal-scope": "bool",
   "--with-screenshot": "value",
   "--tools": "bool",
+  "--fold": "bool",
 } as const;
 const ALIASES = { "-i": "--interactive", "-c": "--compact", "-d": "--depth", "-s": "--selector", "-u": "--urls", "-C": "--cursor" };
 
@@ -57,7 +58,7 @@ function limitOf(ctx: Ctx): number {
 }
 
 function budgetRows(lines: readonly Line[]): BudgetRow[] {
-  return lines.map((line) => ({ text: line.text, level: line.level, tier: line.tier, ref: line.ref, bare: isBare(line.node, line.ref) }));
+  return lines.map((line) => ({ text: line.text, level: line.level, tier: line.tier, ref: line.ref, refs: line.refs, bare: line.bare ?? isBare(line.node, line.ref), counts: line.counts }));
 }
 
 function modalHeader(shot: Shot): string | null {
@@ -228,6 +229,7 @@ async function shotOf(ctx: Ctx, page: Page, plan: Plan): Promise<Shot> {
     visible: plan.shaping,
     tidy: plan.shaping,
     lean: plan.lean,
+    fold: Boolean(options["fold"]),
   });
 }
 
@@ -297,8 +299,12 @@ type Built = { body: string; data: Record<string, unknown>; refs: Ref[] };
 
 async function finish(ctx: Ctx, page: Page, plan: Plan, attempt: Attempt): Promise<Built> {
   const { shot, kept, excluded, extra } = attempt;
-  const keptText = shot.lines.filter((_, index) => kept[index]).map((line) => line.text).join("\n");
-  const { refs, epoch } = await commit(ctx.state, page, shot, keptText, excluded, false, Boolean(plan.options["diff"]) && attempt.trimmed);
+  const keptLines = shot.lines.filter((_, index) => kept[index]);
+  const keptText = keptLines.map((line) => line.text).join("\n");
+  const baselineText = plan.options["fold"]
+    ? keptLines.flatMap((line) => (line.source ? line.source : line.bare && line.node === null ? [] : [line])).map((line) => line.text).join("\n")
+    : keptText;
+  const { refs, epoch } = await commit(ctx.state, page, shot, baselineText, excluded, false, Boolean(plan.options["diff"]) && attempt.trimmed);
   if (shot.info?.modal) flag("snapshot_modal_scoped", true);
   if (extra["fit"] !== undefined) {
     flag("snapshot_budget_trimmed", true);
@@ -314,12 +320,12 @@ async function finish(ctx: Ctx, page: Page, plan: Plan, attempt: Attempt): Promi
   const steady = samePlace(plan.place, settled);
   const visible = !ctx.options["json"] && !ctx.options["out_only"];
   const title = (ctx.state.views.get(page.targetId) as View | undefined)?.title ?? "";
-  if (visible && plan.seen && steady && !attempt.trimmed && modalHeader(shot) === null) {
+  if (visible && plan.seen && steady && !attempt.trimmed && modalHeader(shot) === null && !plan.options["fold"]) {
     rememberShown(ctx.state, { ...settled, scope: plan.scope, command: ctx.state.commandsRun, url: page.url, title, listed: (shot.listed ?? []).map(({ text, ref, key }) => ({ text, ref, key })) });
   } else if (visible && plan.seen && !attempt.trimmed) forgetShown(ctx.state, page.targetId);
   if (shot.whole && plan.seen) {
     const shownLines = shot.lines.filter((_, index) => kept[index]);
-    rememberSeen(ctx.state, page, shownLines, ctx.state.commandsRun, shot.listed === null ? shownLines : contentLines({ ...shot, lines: shownLines }));
+    rememberSeen(ctx.state, page, shownLines, ctx.state.commandsRun, contentLines({ ...shot, lines: shownLines }));
   }
   return { body: [...attempt.headers, attempt.body].filter((part) => part).join("\n"), data, refs };
 }
@@ -405,6 +411,7 @@ export async function cmdSnapshot(ctx: Ctx, argv: string[]): Promise<Result> {
   if (options["diff"] && (selector || depth !== null)) throw new Usage("snapshot --diff compares the whole page, so it takes no -s or -d");
   if (options["diff_new"] && (selector || depth !== null)) throw new Usage("snapshot --diff-new compares the whole page, so it takes no -s or -d");
   if (options["diff_new"] && options["diff"]) throw new Usage("pick one of --diff (what changed) and --diff-new (only what appeared)");
+  if (options["fold"] && (options["diff"] || options["diff_new"])) throw new Usage("snapshot --fold compacts the full snapshot, so it doesn't go with --diff or --diff-new");
   const target = options["with_screenshot"] as string | undefined;
   if (target !== undefined && (!target || target === "--")) throw new Usage("--with-screenshot needs a path for the PNG");
   const page = await ctx.state.page();

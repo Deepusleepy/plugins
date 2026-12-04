@@ -38,6 +38,7 @@ export function scopeOf(options: Record<string, unknown>, selector: string | nul
   if (options["urls"]) parts.push("urls");
   if (options["cursor"]) parts.push("cursor");
   if (options["diff"]) parts.push("diff");
+  if (options["fold"]) parts.push("fold");
   return parts.join(" ");
 }
 
