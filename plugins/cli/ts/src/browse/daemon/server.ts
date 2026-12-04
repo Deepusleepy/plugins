@@ -326,8 +326,19 @@ export class Daemon {
   async settle(): Promise<void> {
     const active = [...this.active];
     if (active.length === 0) return;
-    await within(Promise.allSettled(active.map((task) => task.done)), this.settleTimeout);
+    let settled = false;
+    await within(
+      Promise.allSettled(active.map((task) => task.done)).then(() => {
+        settled = true;
+      }),
+      this.settleTimeout,
+    );
+    if (settled) return;
     for (const task of active) task.stop.abort(new Cancelled());
+    for (const entry of [...this.persistentSockets]) {
+      entry.stopAccepting();
+      entry.destroy();
+    }
     await within(Promise.allSettled(active.map((task) => task.done)), this.cleanupTimeout);
   }
 
@@ -1118,6 +1129,19 @@ function writeAnswer(socket: net.Socket, data: Buffer): Promise<void> {
       reject(new Gone());
       return;
     }
-    socket.write(data, (error) => (error ? reject(error) : resolve()));
+    let finished = false;
+    const done = (error?: Error | null) => {
+      if (finished) return;
+      finished = true;
+      socket.off("close", onGone);
+      socket.off("error", onError);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onGone = () => done(new Gone());
+    const onError = (error: Error) => done(error);
+    socket.once("close", onGone);
+    socket.once("error", onError);
+    socket.write(data, (error) => done(error));
   });
 }
