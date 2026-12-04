@@ -448,7 +448,7 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
   let resolved: { session: string; isAuto: boolean; key: string; config: Map<string, Value> } | null = null;
   let resolving: Promise<{ session: string; isAuto: boolean; key: string; config: Map<string, Value> }> | null = null;
   const resolveTarget = async () => {
-    if (resolved !== null) return resolved;
+    if (!useAuto && resolved !== null) return resolved;
     if (resolving === null) {
       resolving = (async () => {
         const auto = useAuto ? await autoSession(root, namespace, keySource, timeout, call) : null;
@@ -472,9 +472,8 @@ export async function openPersistentSession(found: Found, secrets: Secrets, call
         ]);
         resolved = { session, isAuto: auto !== null, key, config };
         return resolved;
-      })().catch((error) => {
+      })().finally(() => {
         resolving = null;
-        throw error;
       });
     }
     return resolving;

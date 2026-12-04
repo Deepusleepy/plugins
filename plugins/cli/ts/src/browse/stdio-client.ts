@@ -461,7 +461,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     process.stdin.pause();
     process.stdin.removeListener("data", onStdinData);
     process.stdin.removeListener("end", onStdinEnd);
-    process.stdin.removeListener("error", onStdinEnd);
+    process.stdin.removeListener("error", onStdinError);
     for (const prep of preparingByKey.values()) prep.cancel();
     for (const item of activeLinks) item.destroy();
     activeLinks.clear();
@@ -844,6 +844,16 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     maybeDrainComplete();
   };
 
+  const onStdinError = () => {
+    if (finishing) return;
+    stdinEnded = true;
+    exitCode = 1;
+    stdinReader.finish();
+    for (const prep of preparingByKey.values()) prep.cancel();
+    failAllInFlight("stdin_error", "standard input failed");
+    void finish(1);
+  };
+
   onInterrupt(() => void finish(130));
   if (interrupted()) {
     void finish(130);
@@ -852,7 +862,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
 
   process.stdin.on("data", onStdinData);
   process.stdin.on("end", onStdinEnd);
-  process.stdin.on("error", onStdinEnd);
+  process.stdin.on("error", onStdinError);
   process.stdin.resume();
 
   return donePromise;

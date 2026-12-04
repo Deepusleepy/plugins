@@ -6,13 +6,20 @@ import net from "node:net";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { splitGlobals } from "../src/browse/args.ts";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { encodeAnswer } from "../src/browse/daemon/render.ts";
 import { Daemon } from "../src/browse/daemon/server.ts";
 import { spawnDaemon } from "../src/browse/daemon/spawn.ts";
-import { PathError, browseDir, closeFd } from "../src/browse/paths.ts";
+import { BrowseError } from "../src/browse/errors.ts";
+import { PathError, browseDir, closeFd, takeLock } from "../src/browse/paths.ts";
+import { openPersistentSession } from "../src/browse/serve.ts";
+import { AUTO_SESSION_CAP, openBrowseDir, withRegistry } from "../src/browse/session.ts";
 import { dumps } from "../src/json.ts";
 import { loadLibc } from "../src/libc.ts";
+import { closeDir } from "../src/privatefs.ts";
+import { Secrets } from "../src/redact.ts";
+import { Call } from "../src/telemetry.ts";
 
 const TS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN = path.join(TS_DIR, "dist", "ardia-ts");
@@ -883,5 +890,139 @@ describe("PR P3 review hardening regressions", () => {
       if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
       fs.closeSync(daemon.dirFd);
     }
+  });
+
+  test("CR-1: daemon cleanup bounds persistent-socket drain and continues browser cleanup", async () => {
+    const tmp = makeTempDir("p3-cr1-");
+    const cfg = new Map<string, unknown>([
+      ["session", "cr1-test"],
+      ["namespace", "default"],
+      ["key", "0123456789abcdef01234567"],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", tmp],
+      ["endpoint_label", "local"],
+      ["idle_timeout_ms", null],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", "0123456789abcdef01234567"],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    let stopped = false;
+    let destroyed = false;
+    let holdsClosed = false;
+    let disconnected = false;
+    (daemon as unknown as { persistentSockets: Set<unknown> }).persistentSockets.add({
+      stopAccepting() {
+        stopped = true;
+      },
+      drain() {
+        return new Promise<void>(() => {});
+      },
+      destroy() {
+        destroyed = true;
+      },
+    });
+    (daemon as unknown as { holds: { close: () => Promise<void> } }).holds.close = async () => {
+      holdsClosed = true;
+    };
+    (daemon as unknown as { state: { disconnect: () => Promise<void>; connected: boolean } }).state.disconnect = async () => {
+      disconnected = true;
+    };
+    try {
+      const start = Date.now();
+      await (daemon as unknown as { cleanupInner: () => Promise<void> }).cleanupInner();
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeGreaterThanOrEqual(1900);
+      expect(elapsed).toBeLessThan(3500);
+      expect(stopped).toBe(true);
+      expect(destroyed).toBe(true);
+      expect(holdsClosed).toBe(true);
+      expect(disconnected).toBe(true);
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+    }
+  });
+
+  test("CR-2: openPersistentSession re-runs auto-session admission on reconnect after eviction", async () => {
+    const tmp = makeTempDir("p3-cr2-");
+    const savedSession = process.env["ARDIA_SESSION"];
+    const savedAgentSession = process.env["AGENT_BROWSER_SESSION"];
+    const savedAuto = process.env["ARDIA_BROWSE_AUTO_SESSION"];
+    const savedPlugin = process.env["ARDIA_BROWSE_FOR_PLUGIN"];
+    delete process.env["ARDIA_SESSION"];
+    delete process.env["AGENT_BROWSER_SESSION"];
+    process.env["ARDIA_BROWSE_AUTO_SESSION"] = "1";
+    delete process.env["ARDIA_BROWSE_FOR_PLUGIN"];
+    const lockFds: number[] = [];
+    const dir = openBrowseDir(tmp);
+    try {
+      const { found } = splitGlobals(["--data-dir", tmp, "stdio"]);
+      const persistent = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), "/nonexistent/no-daemon");
+      const firstConnect = persistent.connect();
+      await firstConnect.catch(() => {});
+      expect(persistent.isAuto()).toBe(true);
+
+      const now = Math.trunc(Date.now() / 1000);
+      const liveKeys: Record<string, number> = {};
+      for (let i = 0; i < AUTO_SESSION_CAP; i += 1) {
+        const key = `cr2-live-${i}`;
+        const fd = takeLock(`${key}.lock`, dir.fd, false);
+        if (fd === null) throw new Error(`could not lock ${key}`);
+        lockFds.push(fd);
+        liveKeys[key] = now;
+      }
+      withRegistry(dir, () => ({
+        registry: { sessions: liveKeys, evicted: { "cr2-evicted": now } },
+        value: null,
+      }));
+
+      let caught: unknown = null;
+      try {
+        await persistent.connect();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(BrowseError);
+      expect(["session_limit", "session_busy"]).toContain((caught as BrowseError).code);
+    } finally {
+      for (const fd of lockFds) closeFd(fd);
+      closeDir(dir);
+      if (savedSession === undefined) delete process.env["ARDIA_SESSION"];
+      else process.env["ARDIA_SESSION"] = savedSession;
+      if (savedAgentSession === undefined) delete process.env["AGENT_BROWSER_SESSION"];
+      else process.env["AGENT_BROWSER_SESSION"] = savedAgentSession;
+      if (savedAuto === undefined) delete process.env["ARDIA_BROWSE_AUTO_SESSION"];
+      else process.env["ARDIA_BROWSE_AUTO_SESSION"] = savedAuto;
+      if (savedPlugin === undefined) delete process.env["ARDIA_BROWSE_FOR_PLUGIN"];
+      else process.env["ARDIA_BROWSE_FOR_PLUGIN"] = savedPlugin;
+    }
+  });
+
+  test("CR-3: stdio client discards buffered tail and exits nonzero on stdin read error", () => {
+    const tmp = makeTempDir("p3-cr3-");
+    const script = [
+      `import { splitGlobals } from ${JSON.stringify(path.join(TS_DIR, "src/browse/args.ts"))};`,
+      `import { runStdio } from ${JSON.stringify(path.join(TS_DIR, "src/browse/stdio-client.ts"))};`,
+      `import { Secrets } from ${JSON.stringify(path.join(TS_DIR, "src/redact.ts"))};`,
+      `import { Call } from ${JSON.stringify(path.join(TS_DIR, "src/telemetry.ts"))};`,
+      `const { found } = splitGlobals(["--data-dir", ${JSON.stringify(tmp)}, "--session", "cr3-test", "stdio"]);`,
+      `const run = runStdio(found, new Secrets(), new Call(["stdio"]), null);`,
+      `process.stdin.emit("data", Buffer.from(JSON.stringify({ id: "tail", argv: ["help"] }), "utf8"));`,
+      `process.stdin.emit("error", new Error("stdin broke"));`,
+      `const code = await run;`,
+      `process.exit(code);`,
+    ].join("\n");
+    const result = spawnSync(process.execPath, ["-e", script], {
+      cwd: TS_DIR,
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout.trim()).toBe("");
   });
 });

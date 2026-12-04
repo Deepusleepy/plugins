@@ -368,7 +368,19 @@ export class Daemon {
   private async cleanupInner(): Promise<void> {
     const entries = [...this.persistentSockets];
     for (const entry of entries) entry.stopAccepting();
-    await Promise.allSettled(entries.map((entry) => entry.drain()));
+    if (entries.length > 0) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          Promise.allSettled(entries.map((entry) => entry.drain())),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2_000);
+          }),
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    }
     for (const entry of entries) entry.destroy();
     this.persistentSockets.clear();
     await this.holds.close();
