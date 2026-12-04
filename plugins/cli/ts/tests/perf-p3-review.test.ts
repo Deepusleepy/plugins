@@ -14,7 +14,8 @@ import { spawnDaemon } from "../src/browse/daemon/spawn.ts";
 import { BrowseError } from "../src/browse/errors.ts";
 import { PathError, browseDir, closeFd, takeLock } from "../src/browse/paths.ts";
 import { openPersistentSession } from "../src/browse/serve.ts";
-import { AUTO_SESSION_CAP, openBrowseDir, withRegistry } from "../src/browse/session.ts";
+import { AUTO_SESSION_CAP, deriveAutoSession, openBrowseDir, withRegistry } from "../src/browse/session.ts";
+import { endpointChoice, endpointKey, namespaceName, rootOf, sessionKey } from "../src/browse/request.ts";
 import { dumps } from "../src/json.ts";
 import { loadLibc } from "../src/libc.ts";
 import { closeDir } from "../src/privatefs.ts";
@@ -94,37 +95,36 @@ function makeSocketServer(
         sockPath,
         key,
         connections: () => connCount,
-        close: () =>
-          new Promise<void>((done) => {
-            for (const s of sockets) s.destroy();
-            server.close(() => done());
-          }),
+        close: async () => {
+          server.close();
+          for (const s of sockets) s.destroy();
+          server.unref();
+        },
       });
     });
   });
 }
 
-function runStdioProcess(
+async function runStdioProcess(
   exe: string,
   args: string[],
   env: Record<string, string>,
   lines: string[],
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(exe, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (c: Buffer) => {
-      stdout += c.toString("utf8");
-    });
-    child.stderr.on("data", (c: Buffer) => {
-      stderr += c.toString("utf8");
-    });
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
-    for (const line of lines) child.stdin.write(`${line}\n`);
-    child.stdin.end();
+  const proc = Bun.spawn([exe, ...args], {
+    env: { ...process.env, ...env },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
+  for (const line of lines) proc.stdin.write(`${line}\n`);
+  await proc.stdin.end();
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
 }
 
 describe("PR P3 review hardening regressions", () => {
@@ -948,6 +948,74 @@ describe("PR P3 review hardening regressions", () => {
     }
   });
 
+  test("CR-1b: full settle and cleanup shutdown unblocks stalled persistent socket writes instead of burning cleanupTimeout", async () => {
+    const tmp = makeTempDir("p3-cr1b-");
+    const cfg = new Map<string, unknown>([
+      ["session", "cr1b-test"],
+      ["namespace", "default"],
+      ["key", "1123456789abcdef01234567"],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", tmp],
+      ["endpoint_label", "local"],
+      ["idle_timeout_ms", null],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", "1123456789abcdef01234567"],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    (daemon as unknown as { settleTimeout: number }).settleTimeout = 0.2;
+    (daemon as unknown as { cleanupTimeout: number }).cleanupTimeout = 5;
+    let holdsClosed = false;
+    let disconnected = false;
+    (daemon as unknown as { holds: { close: () => Promise<void> } }).holds.close = async () => {
+      holdsClosed = true;
+    };
+    (daemon as unknown as { state: { disconnect: () => Promise<void>; connected: boolean } }).state.disconnect = async () => {
+      disconnected = true;
+    };
+    (daemon as unknown as { encodeRequest: (req: Record<string, unknown>, stop: AbortController, reqId: number | null) => Promise<Buffer> }).encodeRequest = async (_req, _stop, reqId) =>
+      Buffer.from(`${JSON.stringify({ exit: 0, out: "ok\n", err: "", req_id: reqId })}\n`, "utf8");
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pause() {},
+      resume() {},
+      write(_chunk: Buffer | string, _cb?: (err?: Error | null) => void) {
+        return false;
+      },
+      end() {},
+      destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        fakeSocket.emit("close");
+      },
+    });
+    try {
+      const persistentRun = (daemon as unknown as { handlePersistent: (s: unknown, req: Record<string, unknown>, tail: Buffer) => Promise<void> }).handlePersistent(
+        fakeSocket,
+        { keep_alive: true, req_id: 1, argv: ["session", "info"], options: {}, cwd: tmp, env: {} },
+        Buffer.alloc(0),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const start = Date.now();
+      await daemon.settle();
+      await daemon.cleanup();
+      await persistentRun;
+      const elapsed = Date.now() - start;
+      expect(elapsed).toBeLessThan(1500);
+      expect(fakeSocket.destroyed).toBe(true);
+      expect(holdsClosed).toBe(true);
+      expect(disconnected).toBe(true);
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+    }
+  });
+
   test("CR-2: openPersistentSession re-runs auto-session admission on reconnect after eviction", async () => {
     const tmp = makeTempDir("p3-cr2-");
     const savedSession = process.env["ARDIA_SESSION"];
@@ -960,24 +1028,48 @@ describe("PR P3 review hardening regressions", () => {
     delete process.env["ARDIA_BROWSE_FOR_PLUGIN"];
     const lockFds: number[] = [];
     const dir = openBrowseDir(tmp);
+    const sockets = new Set<net.Socket>();
+    let server: net.Server | null = null;
     try {
       const { found } = splitGlobals(["--data-dir", tmp, "stdio"]);
+      const autoId = deriveAutoSession(process.cwd());
+      const ep = endpointChoice(found);
+      const root = rootOf(ep);
+      const key = sessionKey(namespaceName(found), endpointKey(ep, root), autoId, false);
+      const sockPath = path.join(tmp, "Browse", `${key}.sock`);
+      server = net.createServer((s) => {
+        sockets.add(s);
+        s.on("close", () => sockets.delete(s));
+      });
+      await new Promise<void>((resolve, reject) => {
+        server!.once("error", reject);
+        server!.listen(sockPath, () => {
+          fs.chmodSync(sockPath, 0o600);
+          resolve();
+        });
+      });
+
       const persistent = await openPersistentSession(found, new Secrets(), new Call(["stdio"]), "/nonexistent/no-daemon");
-      const firstConnect = persistent.connect();
-      await firstConnect.catch(() => {});
+      const firstLink = await persistent.connect();
+      firstLink.destroy();
+      server.close();
+      for (const s of sockets) s.destroy();
+      server.unref();
+      server = null;
+      fs.rmSync(sockPath, { force: true });
       expect(persistent.isAuto()).toBe(true);
 
       const now = Math.trunc(Date.now() / 1000);
       const liveKeys: Record<string, number> = {};
       for (let i = 0; i < AUTO_SESSION_CAP; i += 1) {
-        const key = `cr2-live-${i}`;
-        const fd = takeLock(`${key}.lock`, dir.fd, false);
-        if (fd === null) throw new Error(`could not lock ${key}`);
+        const liveKey = `cr2-live-${i}`;
+        const fd = takeLock(`${liveKey}.lock`, dir.fd, false);
+        if (fd === null) throw new Error(`could not lock ${liveKey}`);
         lockFds.push(fd);
-        liveKeys[key] = now;
+        liveKeys[liveKey] = now;
       }
       withRegistry(dir, () => ({
-        registry: { sessions: liveKeys, evicted: { "cr2-evicted": now } },
+        registry: { sessions: liveKeys, evicted: { [key]: now } },
         value: null,
       }));
 
@@ -988,8 +1080,13 @@ describe("PR P3 review hardening regressions", () => {
         caught = error;
       }
       expect(caught).toBeInstanceOf(BrowseError);
-      expect(["session_limit", "session_busy"]).toContain((caught as BrowseError).code);
+      expect(["session_limit", "session_busy"]).toContain((caught as BrowseError).code ?? "");
     } finally {
+      if (server !== null) {
+        server.close();
+        for (const s of sockets) s.destroy();
+        server.unref();
+      }
       for (const fd of lockFds) closeFd(fd);
       closeDir(dir);
       if (savedSession === undefined) delete process.env["ARDIA_SESSION"];

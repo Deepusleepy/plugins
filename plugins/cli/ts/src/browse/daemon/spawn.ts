@@ -65,12 +65,14 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
     closeFd(log);
   }
   let exited = false;
+  let readyClosed = false;
   let resolveReady: (() => void) | null = null;
   const readyStream = useReadyPipe ? (child.stdio[3] ?? null) : null;
   const finishReady = () => {
     const done = resolveReady;
     resolveReady = null;
-    if (readyStream !== null) {
+    if (readyStream !== null && !readyClosed) {
+      readyClosed = true;
       readyStream.removeAllListeners();
       readyStream.destroy();
     }

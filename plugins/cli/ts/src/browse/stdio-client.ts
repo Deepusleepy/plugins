@@ -41,6 +41,7 @@ class StdoutWriter {
   private queuedBytes = 0;
   private pressured = false;
   private draining = false;
+  private writeSeq = 0;
   private broken = false;
   private waiters: (() => void)[] = [];
   private readonly secrets: Secrets;
@@ -94,9 +95,29 @@ class StdoutWriter {
   }
 
   private writeChunk(buf: Buffer): void {
+    const seq = ++this.writeSeq;
+    this.draining = true;
+    let settledSync = false;
+    let returned = false;
     try {
-      const ok = process.stdout.write(buf);
-      if (!ok) this.draining = true;
+      const ok = process.stdout.write(buf, (error?: Error | null) => {
+        if (error) {
+          this.handleError();
+          return;
+        }
+        if (this.writeSeq !== seq) return;
+        if (!returned) {
+          settledSync = true;
+          return;
+        }
+        if (this.draining) this.handleDrain();
+      });
+      returned = true;
+      if (this.writeSeq === seq && (ok || settledSync)) {
+        this.draining = false;
+        if (this.queue.length > 0) this.handleDrain();
+        else this.notifyWaiters();
+      }
     } catch {
       this.handleError();
     }
@@ -111,12 +132,26 @@ class StdoutWriter {
         this.pressured = false;
         this.onPressure(false);
       }
+      const seq = ++this.writeSeq;
+      this.draining = true;
+      let settledSync = false;
+      let returned = false;
       try {
-        const ok = process.stdout.write(next);
-        if (!ok) {
-          this.draining = true;
-          return;
-        }
+        const ok = process.stdout.write(next, (error?: Error | null) => {
+          if (error) {
+            this.handleError();
+            return;
+          }
+          if (this.writeSeq !== seq) return;
+          if (!returned) {
+            settledSync = true;
+            return;
+          }
+          if (this.draining) this.handleDrain();
+        });
+        returned = true;
+        if (this.writeSeq === seq && !ok && !settledSync) return;
+        if (this.writeSeq === seq) this.draining = false;
       } catch {
         this.handleError();
         return;

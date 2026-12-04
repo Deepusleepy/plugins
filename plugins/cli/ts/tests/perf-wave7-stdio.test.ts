@@ -68,37 +68,36 @@ function makeSocketServer(
       resolve({
         dir,
         seen,
-        close: () =>
-          new Promise<void>((done) => {
-            for (const s of sockets) s.destroy();
-            server.close(() => done());
-          }),
+        close: async () => {
+          server.close();
+          for (const s of sockets) s.destroy();
+          server.unref();
+        },
       });
     });
   });
 }
 
-function runProcess(
+async function runProcess(
   exe: string,
   args: string[],
   env: Record<string, string>,
   inputLines: string[],
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(exe, args, { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (c: Buffer) => {
-      stdout += c.toString("utf8");
-    });
-    child.stderr.on("data", (c: Buffer) => {
-      stderr += c.toString("utf8");
-    });
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
-    for (const line of inputLines) child.stdin.write(`${line}\n`);
-    child.stdin.end();
+  const proc = Bun.spawn([exe, ...args], {
+    env: { ...process.env, ...env },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
+  for (const line of inputLines) proc.stdin.write(`${line}\n`);
+  await proc.stdin.end();
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
 }
 
 describe("Wave 7 zero-fork stdio coprocess", () => {
