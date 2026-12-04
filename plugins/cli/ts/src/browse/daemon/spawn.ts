@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { dumps, type JsonObject } from "../../json.ts";
 import { utf8 } from "../../pystr.ts";
 import { EndpointError, envEndpoint } from "../endpoint.ts";
-import { closeFd, lockHeld, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, openPrivateFile } from "../paths.ts";
+import { closeFd, lockHeld, O_CREAT, O_RDONLY, O_WRONLY, openPrivateFile } from "../paths.ts";
 
 export const START_TIMEOUT_MS = 15_000;
 const LOG_TAIL = 2000;
@@ -56,9 +56,10 @@ export function spawnDaemon(dir: number, key: string, config: JsonObject, choice
   const useReadyPipe = choice.kind === "ts";
   if (useReadyPipe) prepared.config.set("ready_fd", 3n);
   else prepared.config.delete("ready_fd");
-  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT | O_TRUNC);
+  const log = openPrivateFile(`${key}.log`, dir, O_WRONLY | O_CREAT, 0o600, true);
   let child: ChildProcess;
   try {
+    fs.ftruncateSync(log, 0);
     child = spawn(program, args, { stdio: useReadyPipe ? ["pipe", log, log, "pipe"] : ["pipe", log, log], detached: true, cwd: "/", env: prepared.env });
   } finally {
     closeFd(log);

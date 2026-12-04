@@ -529,7 +529,7 @@ describe("Wave 7 zero-fork stdio coprocess", () => {
       }
 
       const fifoPath = path.join(tmpRoot, "out.fifo");
-      execFileSync("mkfifo", [fifoPath]);
+      execFileSync("mkfifo", [fifoPath], { timeout: 10_000 });
       const readFd = fs.openSync(fifoPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
       const writeFd = fs.openSync(fifoPath, fs.constants.O_WRONLY);
       try {

@@ -669,12 +669,59 @@ export class Daemon {
         partialTimer = null;
       }
     };
+    const MAX_PERSISTENT_OUT_BYTES = 8 * 1024 * 1024;
+    const RESUME_PERSISTENT_OUT_BYTES = 2 * 1024 * 1024;
+    const MAX_PERSISTENT_CONCURRENT = 4;
+    let queuedWriteBytes = 0;
+    let runningReadEncoders = 0;
+    let runningOtherEncoders = 0;
+    let readPaused = false;
+    const producerWaiters = new Set<() => void>();
+    const wakeProducers = () => {
+      for (const wake of [...producerWaiters]) wake();
+    };
+    const isReadLaneRequest = (req: Request): boolean => {
+      const argv = Array.isArray(req["argv"]) ? (req["argv"] as unknown[]) : [];
+      const name = argv.length > 0 ? canonical(String(argv[0])) : "";
+      if (name === "" || name === "close") return false;
+      return laneOf(name, argv.slice(1).map(String), this.state).kind === "read";
+    };
+    const canStartProducer = (readLane: boolean): boolean => {
+      if (queuedWriteBytes >= MAX_PERSISTENT_OUT_BYTES) return false;
+      if (queuedWriteBytes > RESUME_PERSISTENT_OUT_BYTES) {
+        return runningReadEncoders + runningOtherEncoders < 1;
+      }
+      return (readLane ? runningReadEncoders : runningOtherEncoders) < MAX_PERSISTENT_CONCURRENT;
+    };
+    const acquireProducerSlot = async (signal: AbortSignal, readLane: boolean): Promise<boolean> => {
+      while (!closed && !signal.aborted && !canStartProducer(readLane)) {
+        await new Promise<void>((resolve) => {
+          const onWake = () => {
+            producerWaiters.delete(onWake);
+            signal.removeEventListener("abort", onWake);
+            resolve();
+          };
+          producerWaiters.add(onWake);
+          signal.addEventListener("abort", onWake, { once: true });
+        });
+      }
+      if (closed || signal.aborted) return false;
+      if (readLane) runningReadEncoders += 1;
+      else runningOtherEncoders += 1;
+      return true;
+    };
+    const releaseProducerSlot = (readLane: boolean) => {
+      if (readLane) runningReadEncoders = Math.max(0, runningReadEncoders - 1);
+      else runningOtherEncoders = Math.max(0, runningOtherEncoders - 1);
+      wakeProducers();
+    };
     const finish = () => {
       if (closed) return;
       closed = true;
       accepting = false;
       clearPartialTimer();
       for (const stop of allStops) stop.abort(new Cancelled());
+      wakeProducers();
       resolveDone();
     };
     const maybeEndDrained = () => {
@@ -702,10 +749,6 @@ export class Daemon {
       },
     };
     this.persistentSockets.add(entry);
-    const MAX_PERSISTENT_OUT_BYTES = 8 * 1024 * 1024;
-    const RESUME_PERSISTENT_OUT_BYTES = 2 * 1024 * 1024;
-    let queuedWriteBytes = 0;
-    let readPaused = false;
     const writeSerialized = (encoded: Buffer): Promise<void> => {
       if (closed) return Promise.resolve();
       queuedWriteBytes += encoded.length;
@@ -717,10 +760,13 @@ export class Daemon {
         .then(() => (closed ? undefined : writeAnswer(socket, encoded)))
         .finally(() => {
           queuedWriteBytes = Math.max(0, queuedWriteBytes - encoded.length);
-          if (!closed && readPaused && queuedWriteBytes <= RESUME_PERSISTENT_OUT_BYTES) {
-            readPaused = false;
-            socket.resume();
-            drainBuffer();
+          if (!closed && queuedWriteBytes <= RESUME_PERSISTENT_OUT_BYTES) {
+            wakeProducers();
+            if (readPaused) {
+              readPaused = false;
+              socket.resume();
+              drainBuffer();
+            }
           }
         });
       writeChain = writing.catch(() => undefined);
@@ -762,26 +808,39 @@ export class Daemon {
       this.last = monotonic();
       const cancelledReply = (): Buffer =>
         encodeAnswer(130, "", "cancelled\n", [["code", "interrupted"], ["daemon", `ts/${cliVersion()}`], ["req_id", BigInt(reqId)]], MAX_RESPONSE);
+      const readLane = isReadLaneRequest(req);
       const job = (async () => {
         try {
-          let encoded: Buffer;
-          try {
-            encoded = await this.encodeRequest(req, stop, reqId);
-          } catch (error) {
-            if (error instanceof Gone) return;
-            if (error instanceof Cancelled || stop.signal.aborted) {
-              if (!closed) await writeSerialized(cancelledReply());
-              return;
-            }
-            log.exception("request failed", error);
-            encoded = errorReply(reqId, error instanceof Error ? error.message : String(error), "internal_error");
-          }
-          if (closed) return;
-          if (stop.signal.aborted) {
-            await writeSerialized(cancelledReply());
+          if (!(await acquireProducerSlot(stop.signal, readLane))) {
+            if (!closed && stop.signal.aborted) await writeSerialized(cancelledReply());
             return;
           }
-          await writeSerialized(encoded);
+          let writing: Promise<void> | null = null;
+          try {
+            if (closed) return;
+            if (stop.signal.aborted) {
+              writing = writeSerialized(cancelledReply());
+            } else {
+              let encoded: Buffer | null = null;
+              try {
+                encoded = await this.encodeRequest(req, stop, reqId);
+              } catch (error) {
+                if (error instanceof Gone) return;
+                if (error instanceof Cancelled || stop.signal.aborted) {
+                  if (!closed) writing = writeSerialized(cancelledReply());
+                } else {
+                  log.exception("request failed", error);
+                  encoded = errorReply(reqId, error instanceof Error ? error.message : String(error), "internal_error");
+                }
+              }
+              if (writing === null && encoded !== null && !closed) {
+                writing = writeSerialized(stop.signal.aborted ? cancelledReply() : encoded);
+              }
+            }
+          } finally {
+            releaseProducerSlot(readLane);
+          }
+          if (writing !== null) await writing;
         } catch (error) {
           if (!(error instanceof Gone) && !(error instanceof Cancelled)) log.exception("request failed", error);
         } finally {

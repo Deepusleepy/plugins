@@ -424,14 +424,14 @@ describe("Wave 29: direct thin-client daemon spawn and deferred command load", (
     expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
 
     const fifoKey = sessionKey("", `port:${cdp.port}`, "fifo1", build);
-    spawnSync("mkfifo", ["-m", "0600", path.join(browseDir, `${fifoKey}.log`)]);
+    spawnSync("mkfifo", ["-m", "0600", path.join(browseDir, `${fifoKey}.log`)], { timeout: 10_000 });
     const t0 = performance.now();
     const fifoRes = await runBin(BIN, ["browse", "--json", "--port", String(cdp.port), "--session", "fifo1", "tab", "list"], env, 5000);
     expect(fifoRes.code).not.toBe(0);
     expect(performance.now() - t0).toBeLessThan(4000);
 
     const fifoLockKey = sessionKey("", `port:${cdp.port}`, "fifolock1", build);
-    spawnSync("mkfifo", ["-m", "0600", path.join(browseDir, `${fifoLockKey}.lock`)]);
+    spawnSync("mkfifo", ["-m", "0600", path.join(browseDir, `${fifoLockKey}.lock`)], { timeout: 10_000 });
     const t1 = performance.now();
     const fifoLockRes = await runBin(BIN, ["browse", "--json", "--port", String(cdp.port), "--session", "fifolock1", "tab", "list"], env, 5000);
     expect(fifoLockRes.code).not.toBe(0);

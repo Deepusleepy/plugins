@@ -537,7 +537,7 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
           return;
         }
         const slot = inFlight.get(reqId);
-        if (slot === undefined) continue;
+        if (slot === undefined || slot.link !== opened) continue;
         inFlight.delete(reqId);
         byCallerKey.delete(slot.key);
         const busyElsewhere = reply["busy_elsewhere"] === true;
@@ -565,21 +565,23 @@ export async function runStdio(found: Found, secrets: Secrets, call: Call, pytho
     };
     opened.onEnd = () => {
       if (finishing) return;
+      const hadInFlight = failLinkInFlight(opened, "daemon_gone", "the browse daemon disconnected") > 0;
+      disposeLink();
       if (retired) {
-        failLinkInFlight(opened, "daemon_gone", "the browse daemon disconnected");
-        disposeLink();
+        if (hadInFlight) exitCode = 1;
         maybeDrainComplete();
         return;
       }
-      if (!hasInFlightOn(opened) && !stdinEnded) {
-        disposeLink();
+      if (!hadInFlight && !stdinEnded) {
+        return;
+      }
+      if (activeLinks.size > 0 || inFlight.size > 0 || preparing > 0) {
+        if (hadInFlight) exitCode = 1;
+        maybeDrainComplete();
         return;
       }
       daemonClosed = true;
-      const hadInFlight = failLinkInFlight(opened, "daemon_gone", "the browse daemon disconnected") > 0;
-      disposeLink();
-      if (inFlight.size > 0) failAllInFlight("daemon_gone", "the browse daemon disconnected");
-      void finish(hadInFlight || !stdinEnded ? 1 : 0);
+      void finish(hadInFlight || !stdinEnded ? 1 : exitCode);
     };
   };
 

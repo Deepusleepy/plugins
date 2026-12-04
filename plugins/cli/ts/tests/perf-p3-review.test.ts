@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/browse/daemon/config.ts";
 import { encodeAnswer } from "../src/browse/daemon/render.ts";
 import { Daemon } from "../src/browse/daemon/server.ts";
+import { spawnDaemon } from "../src/browse/daemon/spawn.ts";
+import { PathError, browseDir, closeFd } from "../src/browse/paths.ts";
 import { dumps } from "../src/json.ts";
 import { loadLibc } from "../src/libc.ts";
 
@@ -449,7 +451,7 @@ describe("PR P3 review hardening regressions", () => {
     });
     try {
       const fifoPath = path.join(srv.dir, "pipe.js");
-      execFileSync("mkfifo", [fifoPath]);
+      execFileSync("mkfifo", [fifoPath], { timeout: 10_000 });
       for (const exe of [BIN, CORE]) {
         const t0 = Date.now();
         const res = await runStdioProcess(
@@ -507,7 +509,7 @@ describe("PR P3 review hardening regressions", () => {
       process.platform === "darwin"
         ? ["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-DMAX_RESPONSE_BYTES=4096", "-o", testBin, ...thinFiles]
         : ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-D_GNU_SOURCE", "-pthread", "-DMAX_RESPONSE_BYTES=4096", "-o", testBin, ...thinFiles, "-lm"];
-    execFileSync(cc, ccArgs);
+    execFileSync(cc, ccArgs, { timeout: 30_000 });
     fs.copyFileSync(path.join(TS_DIR, "dist", "ardia-libc.so"), path.join(dir, "ardia-libc.so"));
     fs.copyFileSync(CORE, path.join(dir, "ardia-core"));
     fs.chmodSync(path.join(dir, "ardia-core"), 0o755);
@@ -609,9 +611,277 @@ describe("PR P3 review hardening regressions", () => {
     for (const badName of ["ardia-core", "ardia-libc.so"]) {
       const res = spawnSync("sh", [path.join(TS_DIR, "scripts", "build.sh"), "--out", `/tmp/p3r-collide/${badName}`], {
         encoding: "utf8",
+        timeout: 15_000,
       });
       expect(res.status).toBe(64);
       expect(res.stderr).toContain("collides with companion binary");
+    }
+  });
+
+  test("R2-P1: daemon bounds reply production when persistent socket writes stall", async () => {
+    loadLibc(path.join(TS_DIR, "dist", "ardia-libc.so"));
+    const tmp = makeTempDir("ardia-p3r-r2-bp-");
+    const browse = path.join(tmp, "Browse");
+    fs.mkdirSync(browse, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "33445566778899aabbccddee";
+    const cfg = new Map<string, unknown>([
+      ["session", "p3r-r2-bp"],
+      ["namespace", "default"],
+      ["key", key],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", null],
+      ["endpoint_label", "test"],
+      ["idle_timeout_ms", 60000n],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", key],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    const oneMiB = "y".repeat(1024 * 1024);
+    let encodedCount = 0;
+    (daemon as unknown as { encodeRequest: (req: Record<string, unknown>, stop: AbortController, reqId: number | null) => Promise<Buffer> }).encodeRequest = async (_req, _stop, reqId) => {
+      encodedCount += 1;
+      await new Promise((r) => setTimeout(r, 2));
+      return Buffer.from(`${JSON.stringify({ exit: 0, out: oneMiB, err: "", req_id: reqId })}\n`, "utf8");
+    };
+    const pendingCallbacks: (() => void)[] = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pause() {},
+      resume() {},
+      write(_chunk: Buffer | string, cb?: (err?: Error | null) => void) {
+        if (cb) pendingCallbacks.push(() => cb(null));
+        return true;
+      },
+      end() {},
+      destroy() {
+        this.destroyed = true;
+      },
+    });
+    try {
+      const firstReq = { keep_alive: true, req_id: 1, argv: ["get", "title"], options: {}, cwd: tmp, env: {} };
+      const tailLines: string[] = [];
+      for (let i = 2; i <= 16; i += 1) {
+        tailLines.push(JSON.stringify({ keep_alive: true, req_id: i, argv: ["get", "title"], options: {}, cwd: tmp, env: {} }));
+      }
+      const run = (daemon as unknown as { handlePersistent: (s: unknown, req: Record<string, unknown>, tail: Buffer) => Promise<void> }).handlePersistent(
+        fakeSocket,
+        firstReq,
+        Buffer.from(`${tailLines.join("\n")}\n`, "utf8"),
+      );
+      await new Promise((r) => setTimeout(r, 80));
+      expect(encodedCount).toBeLessThanOrEqual(8);
+      expect(encodedCount).toBeGreaterThanOrEqual(4);
+      const deadline = Date.now() + 5000;
+      while ((encodedCount < 16 || pendingCallbacks.length > 0) && Date.now() < deadline) {
+        while (pendingCallbacks.length > 0) pendingCallbacks.shift()!();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      fakeSocket.readableEnded = true;
+      fakeSocket.emit("end");
+      await run;
+      expect(encodedCount).toBe(16);
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+    }
+  });
+
+  test("R2-P2: TS fallback drains retired socket after replacement socket closes post-stdin-EOF", async () => {
+    const build = "p3r-r2-drain";
+    let releaseOld: (() => void) | null = null;
+    const srv = await makeSocketServer("p3r-r2-drain-s", build, (req, send, socket, connIndex) => {
+      const reqId = req["req_id"] as number;
+      const argv = req["argv"] as string[];
+      if (connIndex === 1 && argv[0] === "slow") {
+        releaseOld = () => {
+          send({ req_id: reqId, exit: 0, out: "old-drained\n", err: "" });
+          socket.end();
+        };
+        return;
+      }
+      if (connIndex === 1 && argv[0] === "close") {
+        send({ req_id: reqId, exit: 0, out: "closed\n", err: "" });
+        return;
+      }
+      if (connIndex === 2) {
+        send({ req_id: reqId, exit: 0, out: "new-ok\n", err: "" });
+        socket.end();
+        setTimeout(() => releaseOld?.(), 60);
+      }
+    });
+    try {
+      const child = spawn(CORE, ["browse", "--session", "p3r-r2-drain-s", "--data-dir", srv.dir, "stdio"], {
+        env: { ...process.env, ARDIA_BROWSE_BUILD: build, ARDIA_TELEMETRY: "off" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const replies: Record<string, unknown>[] = [];
+      let buf = "";
+      let notify: (() => void) | null = null;
+      child.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl < 0) break;
+          replies.push(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+          buf = buf.slice(nl + 1);
+        }
+        notify?.();
+      });
+      const waitForCount = async (n: number) => {
+        const deadline = Date.now() + 5000;
+        while (replies.length < n && Date.now() < deadline) {
+          await new Promise<void>((r) => {
+            notify = r;
+            setTimeout(r, 20);
+          });
+        }
+      };
+      child.stdin.write(`${JSON.stringify({ id: "old", argv: ["slow"] })}\n`);
+      child.stdin.write(`${JSON.stringify({ id: "cls", argv: ["close"] })}\n`);
+      await waitForCount(1);
+      child.stdin.write(`${JSON.stringify({ id: "new", argv: ["get", "url"] })}\n`);
+      child.stdin.end();
+      const exitCode = await new Promise<number>((r) => child.once("close", (c) => r(c ?? -1)));
+      expect(exitCode).toBe(0);
+      expect(srv.connections()).toBe(2);
+      const byId = new Map(replies.map((r) => [r["id"], r]));
+      expect(byId.get("cls")?.["ok"]).toBe(true);
+      expect(byId.get("new")?.["ok"]).toBe(true);
+      expect(byId.get("old")?.["ok"]).toBe(true);
+      expect(byId.get("old")?.["out"]).toBe("old-drained\n");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  test("R2-P3: TS fallback spawnDaemon refuses hard-linked log without truncating or chmodding target", () => {
+    loadLibc(path.join(TS_DIR, "dist", "ardia-libc.so"));
+    const tmp = makeTempDir("ardia-p3r-r2-link-");
+    const browse = path.join(tmp, "Browse");
+    fs.mkdirSync(browse, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "445566778899aabbccddeeff";
+    const target = path.join(tmp, "victim.txt");
+    fs.writeFileSync(target, "keep-my-data", { mode: 0o644 });
+    fs.chmodSync(target, 0o644);
+    fs.linkSync(target, path.join(browse, `${key}.log`));
+    const dirFd = browseDir(tmp, false);
+    try {
+      const cfg = new Map<string, unknown>([
+        ["session", "p3r-r2-link"],
+        ["namespace", "default"],
+        ["key", key],
+        ["data_root", tmp],
+      ]);
+      expect(() => spawnDaemon(dirFd, key, cfg as never, { kind: "ts", program: CORE })).toThrow(PathError);
+      expect(fs.readFileSync(target, "utf8")).toBe("keep-my-data");
+      expect(fs.statSync(target).mode & 0o777).toBe(0o644);
+    } finally {
+      closeFd(dirFd);
+    }
+  });
+
+  test("R3-P2: read-lane session info answers immediately while 4 scripts occupy the write-lane encoder slots, and duplicate req_id stays rejected while cancel reply drains", async () => {
+    loadLibc(path.join(TS_DIR, "dist", "ardia-libc.so"));
+    const tmp = makeTempDir("ardia-p3r-r3-lane-");
+    const browse = path.join(tmp, "Browse");
+    fs.mkdirSync(browse, { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "5566778899aabbccddeeff00";
+    const cfg = new Map<string, unknown>([
+      ["session", "p3r-r3-lane"],
+      ["namespace", "default"],
+      ["key", key],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", null],
+      ["endpoint_label", "test"],
+      ["idle_timeout_ms", 60000n],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", key],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    const releaseScripts: (() => void)[] = [];
+    const seenReplies: Record<string, unknown>[] = [];
+    (daemon as unknown as { encodeRequest: (req: Record<string, unknown>, stop: AbortController, reqId: number | null) => Promise<Buffer> }).encodeRequest = async (req, stop, reqId) => {
+      const argv = req["argv"] as string[];
+      if (argv[0] === "script") {
+        await new Promise<void>((resolve, reject) => {
+          releaseScripts.push(resolve);
+          stop.signal.addEventListener("abort", () => reject(stop.signal.reason), { once: true });
+        });
+        return Buffer.from(`${JSON.stringify({ exit: 0, out: "script-done\n", err: "", req_id: reqId })}\n`, "utf8");
+      }
+      return Buffer.from(`${JSON.stringify({ exit: 0, out: "session-info-ok\n", err: "", req_id: reqId })}\n`, "utf8");
+    };
+    let stallWrites = false;
+    const stalledCallbacks: (() => void)[] = [];
+    const fakeSocket = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      readableEnded: false,
+      pause() {},
+      resume() {},
+      write(chunk: Buffer | string, cb?: (err?: Error | null) => void) {
+        const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+        for (const line of text.trim().split("\n")) {
+          if (line) seenReplies.push(JSON.parse(line) as Record<string, unknown>);
+        }
+        if (stallWrites && cb) {
+          stalledCallbacks.push(() => cb(null));
+        } else {
+          cb?.(null);
+        }
+        return true;
+      },
+      end() {},
+      destroy() {
+        this.destroyed = true;
+      },
+    });
+    try {
+      const firstReq = { keep_alive: true, req_id: 1, argv: ["script", "-c", "1"], options: {}, cwd: tmp, env: {} };
+      const tail = [
+        JSON.stringify({ keep_alive: true, req_id: 2, argv: ["script", "-c", "2"], options: {}, cwd: tmp, env: {} }),
+        JSON.stringify({ keep_alive: true, req_id: 3, argv: ["script", "-c", "3"], options: {}, cwd: tmp, env: {} }),
+        JSON.stringify({ keep_alive: true, req_id: 4, argv: ["script", "-c", "4"], options: {}, cwd: tmp, env: {} }),
+        JSON.stringify({ keep_alive: true, req_id: 5, argv: ["session", "info"], options: {}, cwd: tmp, env: {} }),
+      ].join("\n");
+      const run = (daemon as unknown as { handlePersistent: (s: unknown, req: Record<string, unknown>, tail: Buffer) => Promise<void> }).handlePersistent(
+        fakeSocket,
+        firstReq,
+        Buffer.from(`${tail}\n`, "utf8"),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(seenReplies.some((r) => r["req_id"] === 5 && r["out"] === "session-info-ok\n")).toBe(true);
+
+      stallWrites = true;
+      fakeSocket.emit("data", Buffer.from(`${JSON.stringify({ cancel: 1 })}\n`, "utf8"));
+      await new Promise((r) => setTimeout(r, 20));
+      fakeSocket.emit("data", Buffer.from(`${JSON.stringify({ keep_alive: true, req_id: 1, argv: ["session", "info"], options: {}, cwd: tmp, env: {} })}\n`, "utf8"));
+      await new Promise((r) => setTimeout(r, 20));
+      stallWrites = false;
+      while (stalledCallbacks.length > 0) stalledCallbacks.shift()!();
+      while (releaseScripts.length > 0) releaseScripts.shift()!();
+      fakeSocket.readableEnded = true;
+      fakeSocket.emit("end");
+      await run;
+      const req1Replies = seenReplies.filter((r) => r["req_id"] === 1);
+      expect(req1Replies.some((r) => r["code"] === "interrupted")).toBe(true);
+      expect(req1Replies.some((r) => r["code"] === "usage")).toBe(true);
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
     }
   });
 });
