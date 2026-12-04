@@ -98,7 +98,8 @@ export const EVICTED_KEEP = 64;
 const MAX_WALK = 24;
 const WRAPPERS = new Set([
   "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "env", "timeout", "gtimeout", "nohup", "nice",
-  "xargs", "time", "sudo", "doas", "login", "script", "caffeinate", "stdbuf", "unbuffer", "direnv", "mise", "asdf", "rtx", "chronic", "flock",
+  "xargs", "time", "sudo", "doas", "login", "script", "caffeinate", "stdbuf", "unbuffer", "direnv", "mise", "asdf", "rtx", "rtk", "chronic", "flock",
+  "python", "python3", "uv", "sandbox-exec",
 ]);
 
 export type ProcessRow = { pid: number; ppid: number; started: string; name: string };
@@ -199,16 +200,15 @@ export function agentSalt(env: NodeJS.ProcessEnv = process.env): string {
   return "";
 }
 
-export function autoSessionId(launcher: ProcessRow, worktree: string, salt = ""): string {
-  const seed = `${launcher.pid}\0${launcher.started}\0${baseName(launcher.name)}\0${worktree}${salt ? `\0${salt}` : ""}`;
+export function autoSessionId(worktree: string, salt = "", launcher: ProcessRow | null = null): string {
+  const caller = launcher === null ? "" : `${launcher.pid}\0${launcher.started}\0${baseName(launcher.name)}\0`;
+  const seed = `${caller}${worktree}${salt ? `\0${salt}` : ""}`;
   const digest = createHash("sha256").update(seed, "utf8").digest("hex").slice(0, 10);
   return `${AUTO_PREFIX}-${digest}`;
 }
 
-export function deriveAutoSession(cwd: string, rows: ReadonlyMap<number, ProcessRow> = processRows(), parent = process.ppid, salt = agentSalt()): string | null {
-  const launcher = launcherOf(rows, parent);
-  if (launcher === null) return null;
-  return autoSessionId(launcher, worktreeRoot(cwd), salt);
+export function deriveAutoSession(cwd: string, rows: ReadonlyMap<number, ProcessRow> = processRows(), parent = process.ppid, salt = agentSalt()): string {
+  return autoSessionId(worktreeRoot(cwd), salt, launcherOf(rows, parent));
 }
 
 export type AutoRegistry = { sessions: Record<string, number>; evicted: Record<string, number>; reserved?: Record<string, number> };
