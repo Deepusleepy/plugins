@@ -50,35 +50,37 @@ describe("Wave 8 zero-disk MCP screenshots", () => {
   test("inlineShot + displayRefs + readDisplayImage transfer screenshots in memory without disk reads", async () => {
     const state = {} as State;
     const pngBytes = makePng(16, 12);
-    const fakePath = "/tmp/never-written-on-disk/shot-1.png";
-    rememberShot(state, fakePath, { path: fakePath, scale: 0.5, dpr: 2, viewport: { width: 1280, height: 800 }, image: { width: 16, height: 12 } });
-    rememberShotBytes(state, fakePath, pngBytes, "png");
-
-    const shown: DisplayImage[] = [];
-    const ans = displayAnswer(state, shown, fakePath, (f) => f, (shot) => inlineShot(state, shot));
-    expect(ans.ok).toBe(true);
-    expect(shown.length).toBe(1);
-    expect(shown[0]?.mimeType).toBe("image/png");
-    expect(typeof shown[0]?.data).toBe("string");
-
-    const parsed = displayRefs(shown);
-    expect(parsed.length).toBe(1);
-    expect(parsed[0]?.data).toBe(shown[0]?.data);
-    expect(parsed[0]?.mimeType).toBe("image/png");
-
-    const image = await readDisplayImage(parsed[0] as DisplayRef, []);
-    expect(image).not.toBeNull();
-    expect(image?.mimeType).toBe("image/png");
-    expect(image?.width).toBe(16);
-    expect(image?.height).toBe(12);
-    expect(Buffer.from(image!.data, "base64").equals(pngBytes)).toBe(true);
-
-    const blocks = await displayContent(parsed, []);
-    expect(blocks.length).toBe(2);
-    expect(blocks[1]?.type).toBe("image");
-
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wave8-shot-stat-"));
     try {
+      const fakePath = path.join(tmpDir, "shot-1.png");
+      fs.writeFileSync(fakePath, pngBytes);
+      rememberShot(state, fakePath, { path: fakePath, scale: 0.5, dpr: 2, viewport: { width: 1280, height: 800 }, image: { width: 16, height: 12 } });
+      rememberShotBytes(state, fakePath, pngBytes, "png");
+
+      const shown: DisplayImage[] = [];
+      const ans = displayAnswer(state, shown, fakePath, (f) => f, (shot) => inlineShot(state, shot));
+      expect(ans.ok).toBe(true);
+      expect(shown.length).toBe(1);
+      expect(shown[0]?.mimeType).toBe("image/png");
+      expect(typeof shown[0]?.data).toBe("string");
+
+      const parsed = displayRefs(shown);
+      expect(parsed.length).toBe(1);
+      expect(parsed[0]?.data).toBe(shown[0]?.data);
+      expect(parsed[0]?.mimeType).toBe("image/png");
+
+      fs.unlinkSync(fakePath);
+      const image = await readDisplayImage(parsed[0] as DisplayRef, []);
+      expect(image).not.toBeNull();
+      expect(image?.mimeType).toBe("image/png");
+      expect(image?.width).toBe(16);
+      expect(image?.height).toBe(12);
+      expect(Buffer.from(image!.data, "base64").equals(pngBytes)).toBe(true);
+
+      const blocks = await displayContent(parsed, []);
+      expect(blocks.length).toBe(2);
+      expect(blocks[1]?.type).toBe("image");
+
       const realPath = path.join(tmpDir, "shot.png");
       fs.writeFileSync(realPath, pngBytes);
       rememberShotBytes(state, realPath, pngBytes, "png");
@@ -124,11 +126,18 @@ describe("Wave 8 zero-disk MCP screenshots", () => {
   test("shotBuffers LRU evicts oldest entries cleanly when exceeding cap", () => {
     const state = {} as State;
     const sample = makePng(8, 8);
-    for (let i = 0; i < 12; i += 1) {
-      rememberShotBytes(state, `/tmp/s-${i}.png`, sample, "png");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wave8-lru-"));
+    try {
+      for (let i = 0; i < 12; i += 1) {
+        const file = path.join(tmpDir, `s-${i}.png`);
+        fs.writeFileSync(file, sample);
+        rememberShotBytes(state, file, sample, "png");
+      }
+      expect(shotBytesOf(state, path.join(tmpDir, "s-0.png"))).toBeNull();
+      expect(shotBytesOf(state, path.join(tmpDir, "s-11.png"))).not.toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
-    expect(shotBytesOf(state, "/tmp/s-0.png")).toBeNull();
-    expect(shotBytesOf(state, "/tmp/s-11.png")).not.toBeNull();
   });
 
   test("page.screenshot passes format and quality flags through in script prelude", async () => {

@@ -198,7 +198,19 @@ function gitWorktreeSlow(cwd: string): string {
 
 const GIT_OVERRIDE_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"];
 const GIT_TRUTHY = /^(?:1|true|yes|on)$/iu;
-const GIT_CUSTOM_CFG = /^\s*(?:worktree\s*=|bare\s*=\s*(?!false\b|0\b|no\b|off\b))/imu;
+const GIT_FALSY = /^(?:0|false|no|off)$/iu;
+
+function configLineIsCustom(rawLine: string): boolean {
+  const line = rawLine.trim();
+  if (line === "" || line.startsWith("#") || line.startsWith(";") || line.startsWith("[")) return false;
+  const eq = line.indexOf("=");
+  if (eq < 0) return false;
+  const key = line.slice(0, eq).trim().toLowerCase();
+  if (key === "worktree" || key === "worktreeconfig") return true;
+  if (key !== "bare") return false;
+  const val = line.slice(eq + 1).replace(/[;#].*$/u, "").trim();
+  return !GIT_FALSY.test(val);
+}
 
 function isValidGitDir(gitDir: string): boolean {
   if (!existsSync(join(gitDir, "HEAD"))) return false;
@@ -217,9 +229,10 @@ function hasCustomGitConfig(gitDir: string): boolean {
     return true;
   }
   for (const dir of dirs) {
+    if (existsSync(join(dir, "config.worktree"))) return true;
     const cfg = join(dir, "config");
     try {
-      if (existsSync(cfg) && GIT_CUSTOM_CFG.test(readFileSync(cfg, "utf8"))) return true;
+      if (existsSync(cfg) && readFileSync(cfg, "utf8").split(/\r?\n/u).some(configLineIsCustom)) return true;
     } catch {
       return true;
     }
@@ -258,11 +271,14 @@ export function worktreeRoot(cwd: string): string {
           return dir;
         }
       } else if (info.isFile()) {
-        const line = readFileSync(marker, "utf8").split(/\r?\n/u, 1)[0] ?? "";
-        if (!line.startsWith("gitdir:")) return gitWorktreeSlow(cwd);
-        const target = line.slice("gitdir:".length).trim();
-        const resolved = target !== "" ? path.resolve(dir, target) : "";
-        if (resolved !== "" && isValidGitDir(resolved) && !hasCustomGitConfig(resolved)) return dir;
+        const content = readFileSync(marker, "utf8");
+        if (content.includes("\0")) return gitWorktreeSlow(cwd);
+        const match = /^gitdir: ([^\r\n]+)\r?\n?$/u.exec(content);
+        if (match === null) return gitWorktreeSlow(cwd);
+        const target = match[1]!;
+        if (target !== target.trim()) return gitWorktreeSlow(cwd);
+        const resolved = path.resolve(dir, target);
+        if (isValidGitDir(resolved) && !hasCustomGitConfig(resolved)) return dir;
         return gitWorktreeSlow(cwd);
       }
     } catch {}

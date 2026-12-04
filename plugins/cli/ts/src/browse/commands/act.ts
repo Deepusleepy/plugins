@@ -8,7 +8,7 @@ import { shlexQuote } from "../../pylib/shlex.ts";
 import { click, hover, mouseClickAt, type Position, tap, TOUCH_OFF } from "../act/pointer.ts";
 import { drag, listAfter, listBefore } from "../act/drag.ts";
 import { hoverResult, markOverlays, revealedAfter } from "../act/reveal.ts";
-import { choose, comboKind, fieldFacts, type Filled, fill, fillBatchField, plain, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
+import { choose, comboKind, fieldFacts, fieldFactsWithIdent, type Filled, fill, fillBatchField, plain, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
 import { asRecord, expectInput, mouseButton, overFrame, textInserted } from "../act/common.ts";
 import { scroll, SCROLL_DEFAULT } from "../act/scroll.ts";
 import { type Readback, readbackNote, secretField } from "../act/readback.ts";
@@ -332,7 +332,11 @@ async function cmdFill(ctx: Ctx, argv: string[]): Promise<Result> {
 const CHECK_CONNECTED = "(el) => Boolean(el && el.isConnected)";
 const FIELD_IDENT_KEYS = ["id", "name", "placeholder", "ariaLabel", "title"] as const;
 
-type FieldIdent = Record<(typeof FIELD_IDENT_KEYS)[number], string>;
+type FieldIdent = Record<(typeof FIELD_IDENT_KEYS)[number], string> & {
+  uniqueId: boolean;
+  uniqueName: boolean;
+  rootId: string;
+};
 
 function fieldIdentOf(facts: Record<string, unknown>): FieldIdent {
   const raw = facts["ident"];
@@ -343,6 +347,9 @@ function fieldIdentOf(facts: Record<string, unknown>): FieldIdent {
     placeholder: typeof obj["placeholder"] === "string" ? obj["placeholder"] : "",
     ariaLabel: typeof obj["ariaLabel"] === "string" ? obj["ariaLabel"] : "",
     title: typeof obj["title"] === "string" ? obj["title"] : "",
+    uniqueId: obj["uniqueId"] === true,
+    uniqueName: obj["uniqueName"] === true,
+    rootId: typeof obj["rootId"] === "string" ? obj["rootId"] : "",
   };
 }
 
@@ -354,12 +361,13 @@ function sameFieldIdentity(
   const type = String(facts["type"] ?? "");
   if (tag !== prev.tag || type !== prev.type) return false;
   const next = fieldIdentOf(facts);
-  let hasAny = false;
+  if (prev.ident.rootId === "" || prev.ident.rootId !== next.rootId) return false;
   for (const key of FIELD_IDENT_KEYS) {
     if (prev.ident[key] !== next[key]) return false;
-    if (prev.ident[key] !== "") hasAny = true;
   }
-  return hasAny;
+  const stableId = prev.ident.id !== "" && prev.ident.uniqueId && next.uniqueId;
+  const stableName = prev.ident.name !== "" && prev.ident.uniqueName && next.uniqueName;
+  return stableId || stableName;
 }
 
 export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string][], onMutate?: () => void): Promise<Result> {
@@ -413,7 +421,7 @@ export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string]
           if (nextEl.backendId === item.element.backendId) continue;
           const nextKey = `${resolvedPage.targetId}\0${nextEl.frame}\0${nextEl.backendId}`;
           if ((lastWriteStep.get(nextKey) ?? -1) > item.stepIndex) continue;
-          const facts = await fieldFacts(resolvedPage, nextEl);
+          const facts = await fieldFactsWithIdent(resolvedPage, nextEl);
           if (facts["kind"] === "typeahead" || facts["tag"] === "select") continue;
           const checkIdentity = (candidate: Record<string, unknown>): void => {
             if (!sameFieldIdentity(item, candidate)) {
@@ -462,7 +470,7 @@ export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string]
           const step = hooks.begin ? await hooks.begin(ctx, "fill", [selector, text]) : null;
           try {
             const [resolvedPage, element] = await resolve(ctx, selector, false, null);
-            const facts = await fieldFacts(resolvedPage, element);
+            const facts = await fieldFactsWithIdent(resolvedPage, element);
             const typeahead = facts["kind"] === "typeahead";
             const watch = activeWatch.get(resolvedPage);
             const orderBefore = watch?.order.length ?? 0;

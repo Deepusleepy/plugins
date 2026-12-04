@@ -2413,7 +2413,7 @@ from a checkout), `$geoip_disable`, `$process_person_profile: false` and `$sessi
   `tab_diagnostics_used` (`console` or `network requests` read Ardia's always-on `tabs.diagnostics` ring
   without attaching CDP Runtime/Network), `tab_input_used` (pointer, wheel, key or text input went through
   Ardia's `tabs.input` control-socket primitive), `click_with_position` (`click`, `dblclick` or `hover` used
-  `--position x,y`), and `mouse_click` (`mouse click` or `mouse dblclick` clicked viewport coordinates)
+  `--position x,y`), `mouse_click` (`mouse click` or `mouse dblclick` clicked viewport coordinates), `snapshot_cache_hit` (`snapshot --cached` reused a verified unchanged DOM-epoch snapshot), and `fill_form_repaired` (a batched form fill repaired a field detached by an earlier field's handler)
   (watch `total_ms` on `script` against
   `script_calls`, and `error_code` on `script` beside `script_missing_api`), and `cdp_calls` with `cdp_ms_total` (the
   command's own DevTools calls). The daemon counts its share in `ts/src/browse/metrics.ts` and returns it as `metrics`

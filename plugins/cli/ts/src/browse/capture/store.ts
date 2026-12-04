@@ -14,7 +14,7 @@ export type Tracing = { events: unknown[]; done: Promise<void>; finish: () => vo
 
 type ShotStat = { size: bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint };
 
-export type ShotBuffer = { bytes: Uint8Array; mimeType: string; stat: ShotStat | null };
+export type ShotBuffer = { bytes: Uint8Array; mimeType: string; stat: ShotStat };
 
 function readShotStat(file: string): ShotStat | null {
   try {
@@ -25,9 +25,8 @@ function readShotStat(file: string): ShotStat | null {
   }
 }
 
-function sameShotStat(a: ShotStat | null, b: ShotStat | null): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
+function sameShotStat(a: ShotStat, b: ShotStat | null): boolean {
+  if (b === null) return false;
   return a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.ino === b.ino;
 }
 
@@ -66,8 +65,10 @@ export function rememberShotBytes(state: State, file: string, bytes: Uint8Array,
     store.shotBuffers.delete(file);
   }
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_SHOT_BUFFER_ENTRY) return;
-  const mimeType = fmt === "jpeg" || fmt === "jpg" ? "image/jpeg" : fmt === "webp" ? "image/webp" : "image/png";
-  store.shotBuffers.set(file, { bytes, mimeType, stat: readShotStat(file) });
+  const stat = readShotStat(file);
+  if (stat === null) return;
+  const mimeType = fmt === "jpeg" || fmt === "jpg" ? "image/jpeg" : "image/png";
+  store.shotBuffers.set(file, { bytes, mimeType, stat });
   store.shotBufferBytes += bytes.byteLength;
   while (store.shotBuffers.size > MAX_SHOT_BUFFERS || store.shotBufferBytes > MAX_SHOT_BUFFER_TOTAL) {
     const oldest = store.shotBuffers.keys().next().value;

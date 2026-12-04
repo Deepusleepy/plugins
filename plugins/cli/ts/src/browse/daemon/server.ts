@@ -740,6 +740,7 @@ export class Daemon {
     let answer: Answer;
     let closeAfter = false;
     try {
+      if (signal?.aborted) throw new Cancelled();
       if (this.stopping || this.closing) return this.refuseClosing(options, name);
       if (this.state.lost) return render(options, null, new ConnectionLost(), name);
       const limit = commandLimit(name, words, ctx.timeout);
@@ -780,6 +781,7 @@ export class Daemon {
 
   private async withinLimit(limit: number, options: Options, name: string, run: () => Promise<Answer>): Promise<Answer> {
     const outer = currentSignal();
+    if (outer?.aborted) throw new Cancelled();
     const inner = new AbortController();
     const forward = () => inner.abort(new Cancelled());
     outer?.addEventListener("abort", forward, { once: true });

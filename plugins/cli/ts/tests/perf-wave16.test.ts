@@ -68,10 +68,10 @@ describe("Wave 16: adaptive reaction window with isolated-world path and main-wo
       },
     } as unknown as Page;
 
+    const t0 = performance.now();
     await watchReaction(state, page, [new Element("F1", "iso-field", 10, "#search"), null]);
     expect(listenerChecks).toBe(3);
 
-    const t0 = performance.now();
     await settleReaction(state, "click", ["#go"], "T-unwired");
     const elapsed = performance.now() - t0;
     expect(listenerChecks).toBe(6);

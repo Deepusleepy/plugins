@@ -18,7 +18,7 @@ import { McpServer } from "../src/mcp/server.ts";
 describe("Wave 1 native process info and worktree root", () => {
   test.if(process.platform === "darwin")("processBasicInfo matches ps across ancestor chain including root-owned processes", () => {
     const psComm = (pid: number): string =>
-      spawnSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+      spawnSync("/bin/ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).stdout.trim();
     let cur = process.pid;
     const seen = new Set<number>();
     while (cur > 0 && !seen.has(cur)) {
@@ -44,23 +44,23 @@ describe("Wave 1 native process info and worktree root", () => {
     try {
       const repo = path.join(base, "repo");
       mkdirSync(repo, { recursive: true });
-      spawnSync(gitBin, ["init", "-q"], { cwd: repo });
-      spawnSync(gitBin, ["config", "user.email", "test@example.com"], { cwd: repo });
-      spawnSync(gitBin, ["config", "user.name", "Test"], { cwd: repo });
+      spawnSync(gitBin, ["init", "-q"], { cwd: repo, timeout: 10_000 });
+      spawnSync(gitBin, ["config", "user.email", "test@example.com"], { cwd: repo, timeout: 10_000 });
+      spawnSync(gitBin, ["config", "user.name", "Test"], { cwd: repo, timeout: 10_000 });
       writeFileSync(path.join(repo, "f.txt"), "hi\n");
-      spawnSync(gitBin, ["add", "f.txt"], { cwd: repo });
-      spawnSync(gitBin, ["commit", "-q", "-m", "init"], { cwd: repo });
+      spawnSync(gitBin, ["add", "f.txt"], { cwd: repo, timeout: 10_000 });
+      spawnSync(gitBin, ["commit", "-q", "-m", "init"], { cwd: repo, timeout: 10_000 });
 
       const sub = path.join(repo, "a", "b");
       mkdirSync(sub, { recursive: true });
-      const gitTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: sub, encoding: "utf8" }).stdout.trim());
+      const gitTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: sub, encoding: "utf8", timeout: 10_000 }).stdout.trim());
       expect(worktreeRoot(sub)).toBe(gitTop);
 
       const wt = path.join(base, "wt");
-      spawnSync(gitBin, ["worktree", "add", "-q", "-b", "wt-branch", wt], { cwd: repo });
+      spawnSync(gitBin, ["worktree", "add", "-q", "-b", "wt-branch", wt], { cwd: repo, timeout: 10_000 });
       const wtSub = path.join(wt, "nested");
       mkdirSync(wtSub, { recursive: true });
-      const wtTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: wtSub, encoding: "utf8" }).stdout.trim());
+      const wtTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: wtSub, encoding: "utf8", timeout: 10_000 }).stdout.trim());
       expect(worktreeRoot(wtSub)).toBe(wtTop);
 
       const bogus = path.join(base, "bogus");
@@ -73,17 +73,17 @@ describe("Wave 1 native process info and worktree root", () => {
 
       const bareRepo = path.join(base, "bare-cfg");
       mkdirSync(bareRepo, { recursive: true });
-      spawnSync(gitBin, ["init", "-q"], { cwd: bareRepo });
-      spawnSync(gitBin, ["config", "core.bare", "true"], { cwd: bareRepo });
+      spawnSync(gitBin, ["init", "-q"], { cwd: bareRepo, timeout: 10_000 });
+      spawnSync(gitBin, ["config", "core.bare", "true"], { cwd: bareRepo, timeout: 10_000 });
       expect(worktreeRoot(bareRepo)).toBe(realpathSync(bareRepo));
 
       const altTree = path.join(base, "alt-tree");
       mkdirSync(altTree, { recursive: true });
       const custom = path.join(base, "custom-wt");
       mkdirSync(custom, { recursive: true });
-      spawnSync(gitBin, ["init", "-q"], { cwd: custom });
-      spawnSync(gitBin, ["config", "core.worktree", altTree], { cwd: custom });
-      const customGitTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: custom, encoding: "utf8" }).stdout.trim());
+      spawnSync(gitBin, ["init", "-q"], { cwd: custom, timeout: 10_000 });
+      spawnSync(gitBin, ["config", "core.worktree", altTree], { cwd: custom, timeout: 10_000 });
+      const customGitTop = realpathSync(spawnSync(gitBin, ["rev-parse", "--show-toplevel"], { cwd: custom, encoding: "utf8", timeout: 10_000 }).stdout.trim());
       expect(worktreeRoot(custom)).toBe(customGitTop);
 
       const plain = path.join(base, "plain");

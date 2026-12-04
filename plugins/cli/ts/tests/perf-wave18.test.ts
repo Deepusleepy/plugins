@@ -308,7 +308,7 @@ describe("Wave 18: holistic CLI hardening", () => {
                   connected: true,
                   shown: true,
                   filter: false,
-                  ident: { id: "wrong-field", name: "wrong", placeholder: "Enter value", ariaLabel: "", title: "" },
+                  ident: { id: "wrong-field", name: "wrong", placeholder: "Enter value", ariaLabel: "", title: "", uniqueId: true, uniqueName: true, rootId: "doc" },
                 },
               },
             };
@@ -327,7 +327,7 @@ describe("Wave 18: holistic CLI hardening", () => {
                 connected: true,
                 shown: true,
                 filter: false,
-                ident: { id: "right-field", name: "right", placeholder: "Enter value", ariaLabel: "", title: "" },
+                ident: { id: "right-field", name: "right", placeholder: "Enter value", ariaLabel: "", title: "", uniqueId: true, uniqueName: true, rootId: "doc" },
               },
             },
           };

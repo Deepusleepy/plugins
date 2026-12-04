@@ -171,8 +171,7 @@ export async function linkUrls(page: Page, nodes: readonly Node[], frame: string
 export type CollectOptions = { modal?: boolean; visible?: boolean; cached?: boolean };
 export type Collected = { modal: Node | null; hiddenDropped: number; closedRoots: number; oopifFrames: number };
 export const collectedInfo = new WeakMap<Node[], Collected>();
-const pruned = new WeakMap<Page, { dropped: number }>();
-const readIdentities = new WeakMap<Page, Identity>();
+type CollectSink = { loaders: Map<string, string | null>; identity: Identity; tally: { dropped: number } | null };
 
 const SNAPSHOT_CACHE_TTL_MS = 5000;
 const SNAPSHOT_CACHE_MAX = 4;
@@ -244,7 +243,7 @@ const DOM_EPOCH_PROBE = `() => {
     const el = all[i];
     if (el.shadowRoot || (el.localName && el.localName.includes("-"))) return null;
   }
-  const fields = document.querySelectorAll("input,textarea,select");
+  const fields = document.querySelectorAll("input,textarea,select,form,fieldset");
   let formHash = 2166136261;
   if (fields.length > 256) {
     formHash = -1;
@@ -252,7 +251,8 @@ const DOM_EPOCH_PROBE = `() => {
     for (let i = 0; i < fields.length; i += 1) {
       const el = fields[i];
       const sel = el.multiple && el.selectedOptions ? Array.from(el.selectedOptions, (o) => o.index).join(",") : String(el.selectedIndex ?? -1);
-      const s = (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + (el.indeterminate ? "m" : "") + "|" + sel + "|" + (el.disabled ? "1" : "0");
+      const valid = el.validity ? (el.validity.valid ? "1" : "0") : typeof el.matches === "function" ? (el.matches(":invalid") ? "0" : "1") : "";
+      const s = (el.tagName || "") + "|" + (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + (el.indeterminate ? "m" : "") + "|" + sel + "|" + (el.disabled ? "1" : "0") + "|" + valid;
       for (let j = 0; j < s.length; j += 1) {
         formHash ^= s.charCodeAt(j);
         formHash = Math.imul(formHash, 16777619) >>> 0;
@@ -389,13 +389,18 @@ async function fetchAxTree(page: Page, frame: string): Promise<RawAxFrame> {
   return { raw: isAxList(result["nodes"]) ? result["nodes"] : [], read };
 }
 
-function buildFrameNodes(page: Page, frame: string, ax: RawAxFrame, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Node[] {
+function buildFrameNodes(
+  frame: string,
+  ax: RawAxFrame,
+  scopes: number[] | null = null,
+  hidden: ReadonlySet<number> | null = null,
+  sink: CollectSink | null = null,
+): Node[] {
   let raw = ax.raw;
   if (hidden !== null && hidden.size > 0) {
     const cut = pruneHidden(raw, hidden);
     raw = cut.nodes;
-    const tally = pruned.get(page);
-    if (tally !== undefined) tally.dropped += cut.dropped;
+    if (sink?.tally !== null && sink?.tally !== undefined) sink.tally.dropped += cut.dropped;
   }
   let nodes: Node[];
   if (scopes === null) nodes = buildTree(raw);
@@ -410,13 +415,13 @@ function buildFrameNodes(page: Page, frame: string, ax: RawAxFrame, scopes: numb
     }
   }
   for (const node of walk(nodes)) node.frame = frame;
-  readLoaders.get(page)?.set(frame, ax.read.loader);
-  readIdentities.get(page)?.set(frame, ax.read);
+  sink?.loaders.set(frame, ax.read.loader);
+  sink?.identity.set(frame, ax.read);
   return nodes;
 }
 
 export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
-  return buildFrameNodes(page, frame, await fetchAxTree(page, frame), scopes, hidden);
+  return buildFrameNodes(frame, await fetchAxTree(page, frame), scopes, hidden);
 }
 
 export async function scopeElements(state: State, page: Page, selector: string): Promise<[string, Element[]]> {
@@ -527,7 +532,7 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item:
   return results;
 }
 
-export async function stitchFrames(page: Page, nodes: Node[], frame: string, prober: Prober | null = null): Promise<Stitched> {
+export async function stitchFrames(page: Page, nodes: Node[], frame: string, prober: Prober | null = null, sink: CollectSink | null = null): Promise<Stitched> {
   let frontier: Node[] = [...walk(nodes)].filter((node) => (node.role === "Iframe" || node.role === "iframe") && node.backend !== null);
   const seen = new Set<string>([frame]);
   let crossings = 0;
@@ -560,7 +565,7 @@ export async function stitchFrames(page: Page, nodes: Node[], frame: string, pro
       if (probeOutcome.status === "rejected" || axOutcome.status === "rejected") return;
       const probed = probeOutcome.value;
       const hidden = probed === null ? null : (probed.extras.get(target.child)?.hidden ?? null);
-      target.node.children = buildFrameNodes(page, target.child, axOutcome.value, null, hidden);
+      target.node.children = buildFrameNodes(target.child, axOutcome.value, null, hidden, sink);
       target.ok = true;
     });
     for (const { node, child, ok } of targets) {
@@ -581,7 +586,6 @@ export async function stitchFrames(page: Page, nodes: Node[], frame: string, pro
   return { oopifs: crossings, frames: stitched };
 }
 
-const readLoaders = new WeakMap<Page, Map<string, string | null>>();
 export const SNAPSHOT_MOVED = "The page changed document while the snapshot was being taken, so its refs would point into two documents; snapshot again";
 
 export type Identity = Map<string, { loader: string | null; session: string | null }>;
@@ -624,24 +628,16 @@ export function maskSecretValues(state: object, page: Pick<Page, "targetId" | "l
 
 export async function collect(state: State, page: Page, selector: string | null = null, cursor = true, options: CollectOptions = {}): Promise<Node[]> {
   const loaders = new Map<string, string | null>();
-  readLoaders.set(page, loaders);
   const identity: Identity = new Map();
-  readIdentities.set(page, identity);
-  const tally = { dropped: 0 };
   const shaping = Boolean(options.visible || options.modal);
-  if (shaping) pruned.set(page, tally);
-  try {
-    const nodes = await collectInto(state, page, selector, cursor, loaders, identity, shaping ? options : options.cached ? { cached: true } : {});
-    collectedIdentity.set(nodes, identity);
-    return nodes;
-  } finally {
-    if (readLoaders.get(page) === loaders) readLoaders.delete(page);
-    if (readIdentities.get(page) === identity) readIdentities.delete(page);
-    if (pruned.get(page) === tally) pruned.delete(page);
-  }
+  const sink: CollectSink = { loaders, identity, tally: shaping ? { dropped: 0 } : null };
+  const nodes = await collectInto(state, page, selector, cursor, sink, shaping ? options : options.cached ? { cached: true } : {});
+  collectedIdentity.set(nodes, identity);
+  return nodes;
 }
 
-async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, loaders: Map<string, string | null>, identity: Identity, options: CollectOptions): Promise<Node[]> {
+async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, sink: CollectSink, options: CollectOptions): Promise<Node[]> {
+  const { loaders, identity } = sink;
   await page.refreshFrames();
   let frame = (state.frameFor(page) || page.mainFrame) as string;
   const cacheKey = options.cached ? JSON.stringify([frame, selector, cursor, Boolean(options.modal), Boolean(options.visible)]) : null;
@@ -710,24 +706,23 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
     }
     const ax = await fetchAxTree(page, frame);
     if (top !== null && top.modal !== null && !scopes) {
-      const tally = pruned.get(page);
-      const savedDropped = tally?.dropped ?? 0;
-      nodes = buildFrameNodes(page, frame, ax, [top.modal], hidden);
+      const savedDropped = sink.tally?.dropped ?? 0;
+      nodes = buildFrameNodes(frame, ax, [top.modal], hidden, sink);
       modalScoped = nodes.length > 0;
       if (!modalScoped) {
-        if (tally !== undefined) tally.dropped = savedDropped;
-        nodes = buildFrameNodes(page, frame, ax, null, hidden);
+        if (sink.tally !== null) sink.tally.dropped = savedDropped;
+        nodes = buildFrameNodes(frame, ax, null, hidden, sink);
       }
     } else if (scopes) {
-      nodes = buildFrameNodes(page, frame, ax, scopes, hidden);
+      nodes = buildFrameNodes(frame, ax, scopes, hidden, sink);
     } else {
-      nodes = buildFrameNodes(page, frame, ax, null, hidden);
+      nodes = buildFrameNodes(frame, ax, null, hidden, sink);
     }
     if (scopes && nodes.length === 0) {
       const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
       throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
     }
-    oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null)).oopifs;
+    oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null, sink)).oopifs;
     if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
     const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
     const remainingFrames = preloadedFrame === null ? framesUsed : framesUsed.filter((used) => used !== preloadedFrame);
@@ -842,7 +837,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   if (mainTitle !== undefined) collectedTitles.set(nodes, mainTitle);
   let info: Collected | null = null;
   if (prober !== null) {
-    const dropped = pruned.get(page)?.dropped ?? 0;
+    const dropped = sink.tally?.dropped ?? 0;
     if (dropped > 0) flag("snapshot_hidden_text_dropped", true);
     info = { modal: modalScoped ? (nodes[0] ?? null) : null, hiddenDropped: dropped, closedRoots: prober.closedRootsSeen, oopifFrames };
     collectedInfo.set(nodes, info);

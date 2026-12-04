@@ -50,10 +50,20 @@ export type Item = { text: string; exact?: string[]; pieces?: string[] };
 export type Guard = (() => Promise<void>) | null;
 export type Stored = string | Record<string, unknown> | null;
 
-export const FIELD_FACTS = "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id: el.getAttribute('id') || '', name: el.getAttribute('name') || '', placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' } })";
+export const FIELD_FACTS =
+  "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id: el.getAttribute('id') || '', name: el.getAttribute('name') || '', placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' } })";
+
+export const FIELD_FACTS_WITH_IDENT =
+  "(el) => { const root = el.getRootNode && el.getRootNode(); const scope = root && typeof root.querySelectorAll === 'function' ? root : document; const roots = globalThis.__ardiaRootIds || (globalThis.__ardiaRootIds = new WeakMap()); let rootId = scope === document ? 'doc' : roots.get(scope); if (!rootId) { rootId = 'r' + (globalThis.__ardiaRootSeq = (globalThis.__ardiaRootSeq || 0) + 1); roots.set(scope, rootId); } const id = el.getAttribute('id') || ''; const name = el.getAttribute('name') || ''; const countAttr = (attr, val) => { if (!val) return 0; let n = 0; const nodes = scope.querySelectorAll('[' + attr + ']'); for (let i = 0; i < nodes.length; i += 1) { if (nodes[i].getAttribute(attr) === val) { n += 1; if (n > 1) break; } } return n; }; return Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id, name, placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '', uniqueId: countAttr('id', id) === 1, uniqueName: countAttr('name', name) === 1, rootId } }); }";
 
 export async function fieldFacts(page: Page, element: Element): Promise<Record<string, unknown>> {
   const facts = asRecord(await page.call(FIELD_FACTS, [element], { frame: element.frame, read: true }));
+  if (facts["shown"]) page.shownAt = monotonic();
+  return facts;
+}
+
+export async function fieldFactsWithIdent(page: Page, element: Element): Promise<Record<string, unknown>> {
+  const facts = asRecord(await page.call(FIELD_FACTS_WITH_IDENT, [element], { frame: element.frame, read: true }));
   if (facts["shown"]) page.shownAt = monotonic();
   return facts;
 }
@@ -174,10 +184,10 @@ async function fillStandard(
     flag("fill_followed_focus", true);
     element = followed;
     replaced = true;
-    facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+    facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
     secret ||= secretField(facts);
   } else if (replaced && assertTarget !== null) {
-    facts = await fieldFacts(page, element);
+    facts = await fieldFactsWithIdent(page, element);
     secret ||= secretField(facts);
   }
   if (replaced && assertTarget !== null) assertTarget(facts);
@@ -216,7 +226,7 @@ export async function fill(
     flag("fill_followed_focus", true);
     element = opened;
     retargeted = true;
-    facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+    facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
     if (assertTarget !== null) assertTarget(facts);
     secret ||= secretField(facts);
   }
@@ -342,10 +352,10 @@ async function fillPlainFast(
       flag("fill_followed_focus", true);
       element = followed;
       replaced = true;
-      facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+      facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
       secret ||= secretField(facts);
     } else if (replaced && assertTarget !== null) {
-      facts = await fieldFacts(page, element);
+      facts = await fieldFactsWithIdent(page, element);
       secret ||= secretField(facts);
     }
     if (replaced && assertTarget !== null) assertTarget(facts);

@@ -29,6 +29,7 @@ import { ALIASES as READ_ALIASES, flags as readFlags } from "../read/args.ts";
 import { scrolls as readScrolls } from "../read/scroll.ts";
 import { applyReadDelta } from "./read-page.ts";
 import { parseReadUrls } from "./read-urls.ts";
+import { wantsShow } from "./core.ts";
 import { cmdTab } from "./tabs.ts";
 
 export const BATCH_DEFAULT_CAP = OUTPUT_CAP;
@@ -742,6 +743,7 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
     const prepared: PreparedLine[] = [];
     const outKey = (target: string) => (process.platform === "darwin" || process.platform === "win32" ? target.toLowerCase() : target);
     const seenOut = new Set<string>();
+    if (wantsShow(ctx, options)) throw new Usage("batch --parallel doesn't allow --show because it activates a browser tab");
     if (options["out"]) seenOut.add(outKey(ctx.path(String(options["out"]))));
     let widenedFull = Boolean(ctx.options["full"]);
     let widenedMaxOut: unknown = ctx.options["max_output"];
@@ -760,6 +762,7 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
       let lineOptions: Record<string, unknown>;
       [item, saving] = takeOut(item, ran);
       [command, lineOptions] = batchLineOptions(item);
+      if (wantsShow(ctx, lineOptions)) throw new Usage("batch --parallel doesn't allow --show because it activates a browser tab");
       if (ran === "read" && !asksHelp("read", command.slice(1))) {
         let scrollsPage = false;
         try {
@@ -772,7 +775,11 @@ async function runBatch(ctx: Ctx, argv: string[]): Promise<Result> {
       }
       if (saving) {
         const resolved = outKey(ctx.path(saving));
-        if (seenOut.has(resolved)) throw new Usage(`batch --parallel can't write multiple outputs to the same --out file (${saving})`);
+        for (const existing of seenOut) {
+          if (resolved === existing || resolved.startsWith(`${existing}${path.sep}`) || existing.startsWith(`${resolved}${path.sep}`)) {
+            throw new Usage(`batch --parallel can't write overlapping --out paths (${saving})`);
+          }
+        }
         seenOut.add(resolved);
       }
       const lineFull = Boolean(lineOptions["full"]);
