@@ -40,6 +40,7 @@ bun=$(command -v bun 2>/dev/null || true)
 mkdir -p "$(dirname "$out")"
 cd "$here"
 addon=$(dirname "$out")/ardia-libc.so
+core=$(dirname "$out")/ardia-core
 warnings="-std=c11 -Wall -Wextra -Werror"
 case $(uname -s) in
   Darwin)
@@ -50,12 +51,16 @@ case $(uname -s) in
     esac
     compiler="xcrun clang"
     platform="-arch $arch -mmacosx-version-min=13.0"
-    link="-bundle -undefined dynamic_lookup" ;;
+    link="-bundle -undefined dynamic_lookup"
+    thin_link=""
+    thin_libs="" ;;
   Linux)
     [ -z "$target" ] || { echo "build.sh: on Linux the target is the host's" >&2; exit 64; }
     compiler=cc
     platform="-D_GNU_SOURCE -pthread"
-    link="-shared -fPIC -Wl,--build-id=none" ;;
+    link="-shared -fPIC -Wl,--build-id=none"
+    thin_link="-Wl,--build-id=none"
+    thin_libs="-lm" ;;
   *) echo "build.sh: the addon builds on macOS and Linux" >&2; exit 64 ;;
 esac
 if [ -n "$headers" ]; then
@@ -65,16 +70,25 @@ fi
 $compiler $warnings $platform -O2 $link -o "$addon" native/ardia-libc.c
 if command -v sha256sum >/dev/null 2>&1; then digest="sha256sum"; else digest="shasum -a 256"; fi
 sources=$(find src assets vendor native -type f | LC_ALL=C sort | xargs $digest | $digest | cut -c1-12)
-"$bun" build src/main.ts --compile --minify \
+build_id="$version+$sources"
+"$bun" build src/main.ts --compile --minify --format=esm --splitting \
   --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
   --no-compile-autoload-tsconfig --no-compile-autoload-package-json \
   --define "ARDIA_CLI_VERSION=\"$version\"" \
-  --define "ARDIA_CLI_BUILD=\"$version+$sources\"" \
-  ${target:+--target=$target} --outfile "$out" >/dev/null
+  --define "ARDIA_CLI_BUILD=\"$build_id\"" \
+  ${target:+--target=$target} --outfile "$core" >/dev/null
 perl -0777 -pi -e 'for my $name (qw(BUN_BE_BUN BUN_OPTIONS BUN_INSPECT BUN_INSPECT_CONNECT_TO BUN_INSPECT_NOTIFY BUN_INSPECT_PRELOAD)) {
   (my $unmatchable = $name) =~ s/^BUN_/BUN=/;
   my $count = s/\x00\Q$name\E\x00/\x00$unmatchable\x00/g;
   die "build.sh: Bun reads $name in $count places, not 1: check the runtime-switch seal against this Bun\n" unless $count == 1;
-}' "$out"
-[ "$(uname -s)" != Darwin ] || codesign --force --sign - "$out" 2>/dev/null
+}' "$core"
+$compiler $warnings $platform -O2 $thin_link \
+  -DARDIA_CLI_VERSION="\"$version\"" \
+  -DARDIA_CLI_BUILD="\"$build_id\"" \
+  -o "$out" native/thin/*.c $thin_libs
+chmod 755 "$core" "$out"
+if [ "$(uname -s)" = Darwin ]; then
+  codesign --force --sign - "$core" 2>/dev/null
+  codesign --force --sign - "$out" 2>/dev/null
+fi
 echo "$out"

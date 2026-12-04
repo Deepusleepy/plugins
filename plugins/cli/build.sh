@@ -52,6 +52,7 @@ if [ -n "${ARDIA_SIGN_CMD:-}" ]; then
   [ -z "$links" ] || { echo "build.sh: after ARDIA_SIGN_CMD, the plugin folder has links, which Ardia refuses: $links" >&2; exit 1; }
 fi
 [ "$("$dest/bin/ardia" --version)" = "ardia $version" ] || { echo "build.sh: the built ardia doesn't say $version" >&2; exit 1; }
+[ "$("$dest/bin/ardia-core" --version)" = "ardia $version" ] || { echo "build.sh: the built ardia-core doesn't say $version" >&2; exit 1; }
 [ -z "${ARDIA_SIGN_CMD:-}" ] || "$here/scripts/build.sh" "$version" "$out" --from "$dest" >/dev/null
 case $(uname -s) in
   Darwin) (cd "$out" && COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "$packed" cli) ;;

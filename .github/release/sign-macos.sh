@@ -2,7 +2,7 @@
 # Usage: .github/release/sign-macos.sh <cli folder>
 #        .github/release/sign-macos.sh --check <assets dir> <version>
 #   The first form is plugins/cli/build.sh's ARDIA_SIGN_CMD (sh -c "$ARDIA_SIGN_CMD" ardia-sign <out>/cli): it
-#   Developer ID-signs bin/ardia, bin/ardia-libc.so, libexec/esbuild and any other Mach-O in the folder with one
+#   Developer ID-signs bin/ardia, bin/ardia-core, bin/ardia-libc.so, libexec/esbuild and any other Mach-O in the folder with one
 #   identity, the hardened runtime, a secure timestamp and no entitlements, sends them to Apple's notary service in one
 #   submission, fails unless it comes back Accepted, then checks each against the Developer ID requirement for
 #   $APPLE_TEAM_ID. build.sh packs both tarballs from the folder afterwards.
@@ -18,7 +18,7 @@ case "${1:-}" in '' | -h | --help) sed -n '2,15s/^# \{0,1\}//p' "$0"; [ -n "${1:
 
 die() { echo "::error::sign-macos: $*" >&2; exit 1; }
 
-expect_mach_os=(bin/ardia bin/ardia-libc.so libexec/esbuild)
+expect_mach_os=(bin/ardia bin/ardia-core bin/ardia-libc.so libexec/esbuild)
 
 need() {
   local missing=() name
@@ -79,6 +79,7 @@ check() {
     [ -d "$unpacked/$top" ] || die "$name has no $top/ folder"
     verify_tree "$unpacked/$top" "$name"
     [ "$("$unpacked/$top/bin/ardia" --version)" = "ardia $version" ] || die "the ardia in $name doesn't say $version"
+    [ "$("$unpacked/$top/bin/ardia-core" --version)" = "ardia $version" ] || die "the ardia-core in $name doesn't say $version"
   done
 }
 
