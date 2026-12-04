@@ -72,7 +72,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **storage**: `ardia browse storage local|session [get [key] | set <key> <value> | remove <key> | clear]`
 - **stream**: `ardia browse stream enable [--port n] [--input] | disable | status`
 - **styles**: `ardia browse styles <sel> [--property color,margin-top] [--all]`
-- **tab**: `ardia browse tab [list] | new [--label name] [--profile name] [url] | <t1|tab-…|label|targetId> | active | close [tab] [--show]`
+- **tab**: `ardia browse tab [list] | new [--label name] [--profile name] [--background] [--lean] [--instant-motion] [url] | <t1|tab-…|label|targetId> | active | close [tab] [--show]`
 - **text**: `ardia browse text [selector]`
 - **tool**: `ardia browse tool <name> ['{json args}' | -] --yes [--timeout 60s]`
 - **tools**: `ardia browse tools`

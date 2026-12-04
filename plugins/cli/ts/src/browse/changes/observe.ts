@@ -25,7 +25,7 @@ import { noteHeader } from "../../notes-files.ts";
 import { pageSite } from "../../notes.ts";
 import { background, knownCollector } from "./background.ts";
 import { cleanUrl } from "./urls.ts";
-import { diff, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
+import { diff, foldSameOriginChrome, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
 import { addsText, asData, openedAnchors, renderReport } from "./text.ts";
 import { markShown, remember, view, viewFrame } from "./views.ts";
 
@@ -749,7 +749,7 @@ export async function settled<T>(page: Page, run: () => Promise<T>, fast = false
   }
 }
 
-export async function arrival(ctx: Ctx, page: Page, cameFrom: string): Promise<Report | null> {
+export async function arrival(ctx: Ctx, page: Page, cameFrom: string, priorView: View | null = null): Promise<Report | null> {
   const state = ctx.state;
   let nodes: Node[];
   let after: View;
@@ -768,6 +768,11 @@ export async function arrival(ctx: Ctx, page: Page, cameFrom: string): Promise<R
     batch.current = { page, view: after, frame, loader: page.loader(frame), navigations: page.navigations };
   }
   const report = diff(null, after);
+  if (priorView !== null && priorView.loader !== after.loader && priorView.url !== after.url) {
+    const { chromePrefix, chromeSuffix } = foldSameOriginChrome(priorView, report.added, after.url);
+    if (chromePrefix > 0) report.chromePrefix = chromePrefix;
+    if (chromeSuffix > 0) report.chromeSuffix = chromeSuffix;
+  }
   report.notes = arrivalNotes(state, { ...errorView(page), url: cameFrom }, after);
   markShown(state, report, after);
   await addText(ctx, page, nodes, report, null);

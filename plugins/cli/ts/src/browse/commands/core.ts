@@ -14,6 +14,7 @@ import { type State, targetScope } from "../state/state.ts";
 import { monotonic, waitUntil } from "../state/wait.ts";
 import { afterSameDocument, beforeNavigating } from "../read/settle.ts";
 import { arrival, attach, settled } from "../changes/observe.ts";
+import type { View } from "../changes/report.ts";
 import { type Ctx } from "./ctx.ts";
 import { register } from "./index.ts";
 import { OPEN_FLAGS, openTarget, refuseOnBorrowed, tracksBorrowedNav } from "./borrowed.ts";
@@ -549,6 +550,7 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
       : null;
   const freshTab = profile !== null || (here === null && scoped === null && !(state.current && state.targetInfos.has(state.current) && !borrowed));
   let cameFrom = "about:blank";
+  let priorView: View | null = null;
   let replacedFrom: [Set<string>, string] | null = null;
   let page: Page;
   if (freshTab) {
@@ -572,10 +574,17 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
       state.labels.set(label, page.targetId);
     }
     cameFrom = page.url;
+    if (reporting && !state.frames.has(page.targetId) && page.mainFrame !== null) {
+      const saved = state.views.get(page.targetId) as View | undefined;
+      if (saved !== undefined && saved.target === page.targetId && saved.url === page.url && saved.loader === (page.loader(page.mainFrame) || "")) {
+        priorView = saved;
+      }
+    }
     if (url) replacedFrom = [state.documentsOf(page), knownTitle(state, page) || page.url];
     if (page.crashed && url) {
       await navigate(ctx, page, "about:blank");
       cameFrom = "about:blank";
+      priorView = null;
     }
     await applyOpenOptions(ctx, page);
   }
@@ -627,7 +636,7 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
   }
   const result = new Result(data, text);
   if (reporting) {
-    const report = await arrival(ctx, page, cameFrom);
+    const report = await arrival(ctx, page, cameFrom, priorView);
     if (report !== null) return attach(result, report);
   }
   return result;

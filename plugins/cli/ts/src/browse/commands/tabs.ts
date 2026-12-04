@@ -9,7 +9,7 @@ import { type Element, type Page } from "../state/page.ts";
 import { type TabRow } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
 import { newTab, offscreenNote, pageTitle, PROFILE_NEEDS_NAME, showTab, wantsShow } from "./core.ts";
-import { type Ctx } from "./ctx.ts";
+import { Ctx } from "./ctx.ts";
 import { register } from "./index.ts";
 import { need, parse } from "./parse.ts";
 
@@ -75,12 +75,15 @@ export async function closeTab(ctx: Ctx, which: string | undefined, options: { d
 }
 
 export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
-  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool", "--profile": "value" });
-  const state = ctx.state;
+  const [options, args] = parse(argv, { "--label": "value", "--show": "bool", "--background": "bool", "--profile": "value", "--lean": "bool", "--instant-motion": "bool" });
   const action = args[0] ?? "list";
   const profile = (options["profile"] as string | undefined) ?? null;
   if (profile === "") throw new Usage(PROFILE_NEEDS_NAME);
   if (profile !== null && action !== "new") throw new Usage("tab --profile only applies to `tab new`");
+  if (action !== "new" && (options["lean"] || options["instant_motion"])) {
+    throw new Usage("--lean and --instant-motion only apply to `tab new`");
+  }
+  const state = ctx.state;
   await state.connect();
   if (action === "list") {
     await state.refreshTargets();
@@ -89,8 +92,55 @@ export async function cmdTab(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   if (action === "new") {
     const label = (options["label"] as string | undefined) ?? null;
-    const page = await newTab(ctx, args[1] ?? null, label, false, wantsShow(ctx, options), abandonedTab(ctx), null, options["background"] !== true, profile);
-    return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url, ...(profile ? { profile } : {}) }, page.url || "about:blank");
+    const hasMode = Boolean(options["lean"] || options["instant_motion"]);
+    const tabOptions: Record<string, unknown> = { ...ctx.options };
+    if (options["lean"]) tabOptions["lean"] = true;
+    if (options["instant_motion"]) tabOptions["instant_motion"] = true;
+    const tabCtx = hasMode ? new Ctx(state, tabOptions, ctx.cwd, ctx.env, ctx.stdin, "tab") : ctx;
+    const activate = options["background"] !== true;
+    const prevCurrent = state.current;
+    const prevPinned = state.pinnedTarget;
+    const prevHadTab = state.hadTab;
+    const prevLostTab = state.lostTab;
+    let createdId: string | null = null;
+    try {
+      const page = await newTab(
+        tabCtx,
+        args[1] ?? null,
+        label,
+        false,
+        wantsShow(ctx, options),
+        abandonedTab(ctx),
+        (id) => {
+          createdId = id;
+        },
+        activate,
+        profile,
+      );
+      return new Result({ tabId: state.tabId(page.targetId), targetId: page.targetId, url: page.url, ...(profile ? { profile } : {}) }, page.url || "about:blank");
+    } catch (error) {
+      const duplicateLabel = label !== null && !hasMode && state.labels.has(label) && state.labels.get(label) !== createdId;
+      if (createdId !== null && !duplicateLabel) {
+        const targetId = createdId;
+        await shield(async () => {
+          const app = state.appTabs.get(targetId);
+          const outcome = await temptabs.closeReserved(state, targetId);
+          if (outcome.closed) {
+            state.dropRecorded(app);
+            state.forgetTarget(targetId);
+          } else {
+            temptabs.mustClose(state, targetId, true);
+          }
+          if (activate) {
+            if (state.current === targetId || state.current === null) state.current = prevCurrent;
+            if (state.pinTab && (state.pinnedTarget === targetId || state.pinnedTarget === null)) state.pinnedTarget = prevPinned;
+          }
+          if (state.lostTab?.target === targetId) state.lostTab = prevLostTab;
+          if (!prevHadTab && state.current === null && state.opened.size === 0) state.hadTab = false;
+        });
+      }
+      throw error;
+    }
   }
   if (action === "close") return closeTab(ctx, args[1]);
   let targetId: string;

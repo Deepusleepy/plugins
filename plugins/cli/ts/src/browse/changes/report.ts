@@ -1,6 +1,6 @@
 import { pyStr, truthy } from "../../pylib/plain.ts";
 import { reprText } from "../../pylib/str.ts";
-import { attrs, interactiveRows, line } from "../snapshot/render.ts";
+import { attrs, line } from "../snapshot/render.ts";
 import { type Node, walk } from "../snapshot/tree.ts";
 import type { DialogSeen, DownloadSeen } from "./dialogs.ts";
 import type { Throttle } from "./throttle.ts";
@@ -55,8 +55,16 @@ export type Report = {
   settleLimit?: number;
 };
 
-export function entry(level: number, node: Node): Row {
-  return {
+const CHROME_LANDMARKS = new Set(["banner", "navigation", "contentinfo"]);
+const rowChrome = new WeakMap<Row, boolean>();
+
+export function markRowChrome(row: Row, inChrome: boolean): Row {
+  rowChrome.set(row, inChrome);
+  return row;
+}
+
+export function entry(level: number, node: Node, chrome?: boolean): Row {
+  const row: Row = {
     ref: node.ref as string,
     level,
     role: node.role,
@@ -65,10 +73,24 @@ export function entry(level: number, node: Node): Row {
     attrs: attrs(node, false).filter((attr) => !attr.startsWith("ref=")),
     line: line(node, 0, false).slice(2),
   };
+  if (chrome !== undefined) rowChrome.set(row, chrome);
+  return row;
 }
 
 export function entriesOf(nodes: readonly Node[]): Row[] {
-  return interactiveRows(nodes).map(([level, node]) => entry(level, node));
+  const rows: Row[] = [];
+  const visit = (node: Node, level: number, inChrome: boolean, inMain: boolean) => {
+    const insideMain = inMain || node.role === "main";
+    const chrome = !insideMain && (inChrome || CHROME_LANDMARKS.has(node.role));
+    let here = level;
+    if (node.ref) {
+      rows.push(entry(here, node, chrome));
+      here += 1;
+    }
+    for (const child of node.children) visit(child, here, chrome, insideMain);
+  };
+  for (const node of nodes) visit(node, 0, false, false);
+  return rows;
 }
 
 export function containerKey(frame: string | null, backend: number): string {
@@ -115,6 +137,8 @@ function sameOrigin(a: string, b: string): boolean {
 
 function sameChromeRow(a: Row, b: Row): boolean {
   return (
+    rowChrome.get(a) === true &&
+    rowChrome.get(b) === true &&
     a.role === b.role &&
     a.name === b.name &&
     a.value === b.value &&
@@ -124,6 +148,23 @@ function sameChromeRow(a: Row, b: Row): boolean {
   );
 }
 
+export function foldSameOriginChrome(before: View, added: readonly Row[], afterUrl: string): { chromePrefix: number; chromeSuffix: number } {
+  if (!sameOrigin(before.url, afterUrl) || before.entries.length === 0 || added.length === 0) return { chromePrefix: 0, chromeSuffix: 0 };
+  let prefix = 0;
+  const maxPrefix = Math.min(before.entries.length, added.length);
+  while (prefix < maxPrefix && sameChromeRow(before.entries[prefix] as Row, added[prefix] as Row)) prefix += 1;
+  if (prefix < 3) prefix = 0;
+  let suffix = 0;
+  const maxSuffix = Math.min(before.entries.length - prefix, added.length - prefix);
+  while (
+    suffix < maxSuffix &&
+    sameChromeRow(before.entries[before.entries.length - 1 - suffix] as Row, added[added.length - 1 - suffix] as Row)
+  ) suffix += 1;
+  if (suffix < 2) suffix = 0;
+  if (prefix + suffix >= added.length) return { chromePrefix: 0, chromeSuffix: 0 };
+  return { chromePrefix: prefix, chromeSuffix: suffix };
+}
+
 export function diff(before: View | null, after: View, writes: readonly Write[] | null = null, foldChrome = false): Report {
   const newDocument = before === null || before.loader !== after.loader;
   const old = new Map<string, Row>();
@@ -131,23 +172,7 @@ export function diff(before: View | null, after: View, writes: readonly Write[] 
   const now = new Map<string, Row>();
   for (const row of after.entries) now.set(row.ref, row);
   const added = after.entries.filter((row) => !old.has(row.ref));
-  let chromePrefix = 0;
-  let chromeSuffix = 0;
-  if (foldChrome && newDocument && before !== null && sameOrigin(before.url, after.url) && before.entries.length > 0 && added.length > 0) {
-    let prefix = 0;
-    const maxPrefix = Math.min(before.entries.length, added.length);
-    while (prefix < maxPrefix && sameChromeRow(before.entries[prefix] as Row, added[prefix] as Row)) prefix += 1;
-    if (prefix < 3) prefix = 0;
-    let suffix = 0;
-    const maxSuffix = Math.min(before.entries.length - prefix, added.length - prefix);
-    while (
-      suffix < maxSuffix &&
-      sameChromeRow(before.entries[before.entries.length - 1 - suffix] as Row, added[added.length - 1 - suffix] as Row)
-    ) suffix += 1;
-    if (suffix < 2) suffix = 0;
-    chromePrefix = prefix;
-    chromeSuffix = suffix;
-  }
+  const { chromePrefix, chromeSuffix } = foldChrome && newDocument && before !== null ? foldSameOriginChrome(before, added, after.url) : { chromePrefix: 0, chromeSuffix: 0 };
   const removed = newDocument ? [] : before.entries.filter((row) => !now.has(row.ref));
   const changed: [Row, Row][] = [];
   for (const row of after.entries) {

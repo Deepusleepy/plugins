@@ -740,7 +740,13 @@
       : () => pBrowse("get", "url").then(data("url"));
     const pApi = {
       here: () => pBrowse("here").then(text),
-      goto: async (url) => (await pBrowse("open", "--", await pAbsolute(url))).data,
+      goto: async (url, options) => {
+        const opts = plainObject(options) ? options : {};
+        const extra = [];
+        if (opts.lean === true) extra.push("--lean");
+        if (opts.instantMotion === true) extra.push("--instant-motion");
+        return (await pBrowse("open", ...extra, "--", await pAbsolute(url))).data;
+      },
       back: () => pBrowse("back").then(data("url")),
       forward: () => pBrowse("forward").then(data("url")),
       reload: () => pBrowse("reload").then(data("url")),
@@ -1237,10 +1243,14 @@
   const page = makePageApi(null, null, closeTab);
   const openTab = async (url, options) => {
     const opts = plainObject(options) ? options : {};
+    const resolved = url !== undefined && url !== null && url !== "" ? await absolute(url) : null;
     const argv = ["tab", "new"];
-    if (url !== undefined && url !== null && url !== "") argv.push(await absolute(url));
+    if (resolved !== null && !resolved.startsWith("-")) argv.push(resolved);
     if (opts.label) argv.push("--label", String(opts.label));
     if (opts.background === true) argv.push("--background");
+    if (opts.lean === true) argv.push("--lean");
+    if (opts.instantMotion === true) argv.push("--instant-motion");
+    if (resolved !== null && resolved.startsWith("-")) argv.push("--", resolved);
     const req = { argv, parallelTab: true };
     if (opts.activate === true) req.activate = true;
     if (opts.keepBackground === true) req.keepBackground = true;

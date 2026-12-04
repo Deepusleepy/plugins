@@ -57,8 +57,16 @@ export function noteShown(state: State, seen: View): void {
 
 export function markShown(state: State, report: Report, after: View): void {
   const shown = shownOf(state);
-  report.back = report.added.filter((row) => shown.get(row.ref) === row.line).map((row) => row.ref);
-  for (const row of after.entries) shown.set(row.ref, row.line);
+  const chromePrefix = report.chromePrefix ?? 0;
+  const chromeSuffix = report.chromeSuffix ?? 0;
+  const chromeCount = chromePrefix + chromeSuffix;
+  const folded = chromeCount > 0 && chromeCount < report.added.length;
+  const exposed = folded ? report.added.slice(chromePrefix, report.added.length - chromeSuffix) : report.added;
+  const exposedSet = folded ? new Set(exposed.map((row) => row.ref)) : null;
+  report.back = exposed.filter((row) => shown.get(row.ref) === row.line).map((row) => row.ref);
+  for (const row of after.entries) {
+    if (exposedSet === null || exposedSet.has(row.ref)) shown.set(row.ref, row.line);
+  }
 }
 
 export function previous(state: State, page: Page): View | null {
