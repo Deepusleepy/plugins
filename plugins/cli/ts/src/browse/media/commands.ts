@@ -18,6 +18,7 @@ import { type Json, record } from "../state/records.ts";
 import { captureOf, rememberShotBytes } from "../capture/store.ts";
 import { take } from "../snapshot/take.ts";
 import { frameOffset } from "../state/offsets.ts";
+import { localRootOffset } from "../state/frames.ts";
 import { type AnnotationRow, drawAnnotations, thresholdOf } from "./draw.ts";
 import { refNumber } from "../state/refs.ts";
 import { defaultPath } from "./paths.ts";
@@ -135,10 +136,11 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
     }
     if (within !== null) region = [within.x, within.y, within.x + within.width, within.y + within.height];
   }
+  const offsets = new Map<string, [number, number]>();
   const refs = ctx.state.snapshotRefs();
   const quadLists = await mapLimited(refs, 16, async (ref) => {
     try {
-      const found = (await page.send("DOM.getContentQuads", { backendNodeId: ref.backend }))["quads"];
+      const found = (await page.send("DOM.getContentQuads", { backendNodeId: ref.backend }, { session: page.sessionFor(ref.frame) }))["quads"];
       return Array.isArray(found) ? found : [];
     } catch (error) {
       if (!quiet(error)) throw error;
@@ -149,12 +151,18 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
     const ref = refs[index]!;
     const quads = quadLists[index]!;
     if (quads.length === 0) continue;
+    let offset = offsets.get(ref.frame);
+    if (offset === undefined) {
+      offset = await localRootOffset(page, ref.frame);
+      offsets.set(ref.frame, offset);
+    }
+    const [ox, oy] = offset;
     const quad = (quads[0] as number[]).map(Number);
     const xs = quad.filter((_, idx) => idx % 2 === 0);
     const ys = quad.filter((_, idx) => idx % 2 === 1);
     const box = {
-      x: roundHalfEven(Math.min(...xs)),
-      y: roundHalfEven(Math.min(...ys)),
+      x: roundHalfEven(Math.min(...xs) + ox),
+      y: roundHalfEven(Math.min(...ys) + oy),
       width: roundHalfEven(Math.max(...xs) - Math.min(...xs)),
       height: roundHalfEven(Math.max(...ys) - Math.min(...ys)),
     };
@@ -284,7 +292,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   if (selector) {
     let element: Element;
     [page, element] = await ctx.state.locate(selector);
-    await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId });
+    await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
     const [box, [ox, oy], vp] = await Promise.all([rect(page, element), frameOffset(page, element.frame), viewportOf(page)]);
     clip = {
       x: pyFloat(num(box["x"]) + ox + num(vp["scrollX"])),
@@ -351,7 +359,7 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
   if (want.selector !== null) {
     let element: Element;
     [page, element] = await ctx.state.locate(want.selector);
-    await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId });
+    await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId }, { session: page.sessionFor(element.frame) });
     const [nextLayout, box, [ox, oy]] = await Promise.all([layoutOf(page), rect(page, element), frameOffset(page, element.frame)]);
     layout = nextLayout;
     area = { x: num(box["x"]) + ox, y: num(box["y"]) + oy, width: Math.max(1, num(box["width"])), height: Math.max(1, num(box["height"])) };
@@ -479,13 +487,18 @@ export async function cmdHighlight(ctx: Ctx, argv: string[]): Promise<Result> {
   const [, args] = parse(argv);
   need(args, 1, "highlight <selector>");
   const [page, element] = await resolve(ctx, args[0] as string);
+  const session = page.sessionFor(element.frame);
   try {
-    await page.send("DOM.enable");
-    await page.send("Overlay.enable");
-    await page.send("Overlay.highlightNode", {
-      backendNodeId: element.backendId,
-      highlightConfig: { contentColor: { r: 111, g: 168, b: 220, a: 0.66 }, borderColor: { r: 255, g: 0, b: 0, a: 1 }, showInfo: true },
-    });
+    await page.send("DOM.enable", null, { session });
+    await page.send("Overlay.enable", null, { session });
+    await page.send(
+      "Overlay.highlightNode",
+      {
+        backendNodeId: element.backendId,
+        highlightConfig: { contentColor: { r: 111, g: 168, b: 220, a: 0.66 }, borderColor: { r: 255, g: 0, b: 0, a: 1 }, showInfo: true },
+      },
+      { session },
+    );
   } catch (error) {
     if (error instanceof Gated) throw error.during("highlight");
     throw error;
