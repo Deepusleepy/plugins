@@ -661,7 +661,7 @@ export class State extends Refs implements temptabs.TempTabState {
     this.usedAt.set(targetId, monotonic());
   }
 
-  async page(target: string | null = null): Promise<Page> {
+  async page(target: string | null = null, forDialog = false): Promise<Page> {
     await this.connect();
     const started = clock();
     const scoped = target ?? targetScope.getStore() ?? null;
@@ -693,11 +693,18 @@ export class State extends Refs implements temptabs.TempTabState {
       page = new Page(this, targetId);
       this.pages.set(targetId, page);
     }
-    if (this.attachesInFlight.has(page) || !this.attachedFully(page)) {
-      const before = page.attaches;
-      if ((await this.attachShared(page)) || before > 0) flag("reattached_after_detach", true);
+    const attached = page;
+    const attachesBefore = attached.attaches;
+    attached.dialogAttach = forDialog;
+    try {
+      if (this.attachesInFlight.has(attached) || !this.attachedFully(attached)) {
+        if ((await this.attachShared(attached)) || attachesBefore > 0) flag("reattached_after_detach", true);
+      }
+      const blockedJustNow = forDialog && attached.enableBlocked && attached.attaches !== attachesBefore;
+      if (attached.needsEnable && !attached.crashed && !blockedJustNow) await attached.enablePage();
+    } finally {
+      attached.dialogAttach = false;
     }
-    if (page.needsEnable && !page.crashed) await page.enablePage();
     this.hadTab = true;
     spent("attach_ms", started);
     return page;

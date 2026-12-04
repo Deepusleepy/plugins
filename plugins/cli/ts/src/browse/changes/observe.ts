@@ -394,7 +394,7 @@ export async function watchReaction(state: State, page: Page, react: Reaction): 
 }
 
 export function reactionWaits(name: string | null, argv: readonly string[]): boolean {
-  if (name !== null && ["keyboard", "keydown", "keyup", "tab", "notes", "frame"].includes(name)) return false;
+  if (name !== null && ["keyboard", "keydown", "keyup", "tab", "notes", "frame", "dialog"].includes(name)) return false;
   if (name === "get" && (argv[0] === "url" || argv[0] === "title")) return false;
   if (name !== "press") return true;
   try {

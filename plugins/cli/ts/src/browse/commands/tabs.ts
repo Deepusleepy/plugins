@@ -201,12 +201,24 @@ async function dismissLeftOpen(page: Page): Promise<void> {
   flag("dialog_dismissed_after_failure", true);
 }
 
+const DIALOG_BEFORE_ATTACH =
+  "The page isn't answering, most likely because a JavaScript dialog opened before this session attached to the tab. " +
+  "Ardia lets only a session that was watching when a dialog opened answer it, so answer it in the tab, then run the command again";
+
+function noDialogShowing(error: unknown): boolean {
+  return error instanceof CdpError && error.cdpMessage.includes("No dialog is showing");
+}
+
 export async function cmdDialog(ctx: Ctx, argv: string[]): Promise<Result> {
   const [, args] = parse(argv);
   const action = args[0] ?? "status";
-  const page = await ctx.state.page();
+  if (action !== "status" && action !== "accept" && action !== "dismiss") throw new Usage("Usage: ardia browse dialog accept [text] | dismiss | status");
+  const page = await ctx.state.page(null, true);
   const dialog = page.dialog;
   if (action === "status") {
+    if (!dialog && page.enableBlocked) {
+      return new Result({ hasDialog: null, unanswered: true }, `? ${DIALOG_BEFORE_ATTACH}`, true);
+    }
     if (!dialog) return new Result({ hasDialog: false }, "✓ No dialog is currently open");
     const message = dialog["message"] ?? "";
     return new Result(
@@ -215,14 +227,18 @@ export async function cmdDialog(ctx: Ctx, argv: string[]): Promise<Result> {
       true,
     );
   }
-  if (action !== "accept" && action !== "dismiss") throw new Usage("Usage: ardia browse dialog accept [text] | dismiss | status");
-  if (!dialog) throw new BrowseError("No dialog is currently open");
+  if (!dialog && !page.enableBlocked) throw new BrowseError("No dialog is currently open");
   const params: Record<string, unknown> = { accept: action === "accept" };
   if (action === "accept" && args.length > 1) params["promptText"] = args.slice(1).join(" ");
   await shield(async () => {
     try {
-      await page.send("Page.handleJavaScriptDialog", params);
+      await page.send("Page.handleJavaScriptDialog", params, { timeout: DIALOG_FALLBACK_TIMEOUT });
     } catch (error) {
+      if (noDialogShowing(error)) {
+        if (page.enableBlocked) throw new BrowseError(DIALOG_BEFORE_ATTACH, null, "dialog_blocked");
+        page.dialog = null;
+        throw new BrowseError("No dialog is currently open");
+      }
       if (!(error instanceof ConnectionLost)) await dismissLeftOpen(page);
       throw error;
     }

@@ -15,6 +15,7 @@ export const WORLD_NAME = "ardia-browse";
 export const LIVE_WAIT = 0.5;
 export const CRASH_PROBE = 5.0;
 export const BUSY_PROBE = 3.0;
+export const DIALOG_ENABLE_WAIT = 1.5;
 export const BUSY_MEMORY = 120.0;
 export const HIDDEN_TAB =
   "[{tab}] is a background tab, and this Ardia doesn't deliver mouse or keyboard input to background tabs. use: ardia browse tab {tab} --show (or open <url> --show)";
@@ -142,6 +143,8 @@ export class Page {
   dragIntercepted: ((data: Json) => void) | null = null;
   crashed = false;
   needsEnable = false;
+  dialogAttach = false;
+  enableBlocked = false;
   awake = false;
   unansweredAt = 0;
   private framesFreshUntil = 0;
@@ -229,7 +232,17 @@ export class Page {
   async enablePage(): Promise<void> {
     const pending = this.attaching;
     this.needsEnable = true;
-    await this.send("Page.enable");
+    this.enableBlocked = false;
+    if (this.dialogAttach) this.unansweredAt = 0;
+    try {
+      await this.send("Page.enable", null, this.dialogAttach ? { timeout: DIALOG_ENABLE_WAIT } : {});
+    } catch (error) {
+      if (!this.dialogAttach || !(error instanceof PageBusy)) throw error;
+      this.enableBlocked = true;
+      flag("dialog_enable_blocked", true);
+      if (pending !== null) this.publish(pending);
+      return;
+    }
     await this.send("Page.setLifecycleEventsEnabled", { enabled: true });
     await oopif.autoAttach(this, this.session);
     await this.refreshFrames();
