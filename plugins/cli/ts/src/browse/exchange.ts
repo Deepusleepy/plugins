@@ -30,14 +30,19 @@ export class Link {
   limit = MAX_RESPONSE;
   waking: (() => void) | undefined;
   socket: Socket | undefined;
-  private queued: Uint8Array | undefined;
-  private flushedThen: (() => void) | undefined;
+  onChunk: ((chunk: Uint8Array) => void) | undefined;
+  onEnd: ((failure?: string) => void) | undefined;
+  private readonly writeQueue: { bytes: Uint8Array; flushed?: () => void }[] = [];
 
   wake(): void {
     this.waking?.();
   }
 
   received(chunk: Uint8Array): void {
+    if (this.onChunk !== undefined) {
+      this.onChunk(chunk);
+      return;
+    }
     const got = this.got;
     if (got.lineEnded || got.tooLarge) return;
     got.chunks.push(chunk);
@@ -50,36 +55,45 @@ export class Link {
   ended(failure?: string): void {
     this.got.ended = true;
     if (failure !== undefined) this.got.failure ??= failure;
+    if (this.onEnd !== undefined) this.onEnd(this.got.failure);
     this.wake();
   }
 
-  send(bytes: Uint8Array, flushed: () => void): void {
-    this.queued = bytes;
-    this.flushedThen = flushed;
+  send(bytes: Uint8Array, flushed?: () => void): void {
+    this.writeQueue.push(flushed === undefined ? { bytes } : { bytes, flushed });
     this.drain();
   }
 
   drain(): void {
     const socket = this.socket;
-    const queued = this.queued;
-    if (socket === undefined || queued === undefined) return;
-    const wrote = socket.write(queued);
-    if (wrote < 0) {
-      this.ended("EPIPE");
-      return;
+    if (socket === undefined) return;
+    while (this.writeQueue.length > 0) {
+      const head = this.writeQueue[0] as { bytes: Uint8Array; flushed?: () => void };
+      const wrote = socket.write(head.bytes);
+      if (wrote < 0) {
+        this.ended("EPIPE");
+        return;
+      }
+      if (wrote < head.bytes.length) {
+        head.bytes = head.bytes.subarray(wrote);
+        return;
+      }
+      this.writeQueue.shift();
+      head.flushed?.();
     }
-    if (wrote < queued.length) {
-      this.queued = queued.subarray(wrote);
-      return;
-    }
-    this.queued = undefined;
-    const then = this.flushedThen;
-    this.flushedThen = undefined;
-    then?.();
     this.wake();
   }
 
+  pause(): void {
+    this.socket?.pause();
+  }
+
+  resume(): void {
+    this.socket?.resume();
+  }
+
   destroy(): void {
+    this.writeQueue.length = 0;
     this.socket?.terminate();
     this.socket = undefined;
   }

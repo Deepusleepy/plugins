@@ -419,3 +419,51 @@ export async function roundTrip(found: Found, rest: string[], secrets: Secrets, 
   if (pyTruthy(answer.get("busy_elsewhere"))) answer = await readBeside(payload, rest, { root, namespace, keySource, session, timeout, config, python }, call);
   return withNotice(answer);
 }
+
+export type PersistentSession = {
+  connect: () => Promise<Link>;
+  options: Record<string, unknown>;
+  session: string;
+  isAuto: boolean;
+};
+
+export async function openPersistentSession(found: Found, secrets: Secrets, call: Call, python: string | null): Promise<PersistentSession> {
+  const { entries: options, timeout } = optionsFrom(found);
+  let session = sessionName(found);
+  const namespace = namespaceName(found);
+  const endpoint = endpointChoice(found);
+  for (const secret of urlsWithSecrets(endpoint.ws)) secrets.add(secret);
+  const root = rootOf(endpoint);
+  const keySource = endpointKey(endpoint, root);
+  const auto = autoSessionsOn(found) ? await autoSession(root, namespace, keySource, timeout, call) : null;
+  if (auto !== null) session = auto.session;
+  options.set("_session", session);
+  checkIdle(found);
+  const key = sessionKey(namespace, keySource, session, process.env.ARDIA_BROWSE_FOR_PLUGIN === "1");
+  const idle = found.value("idle_timeout") || process.env.AGENT_BROWSER_IDLE_TIMEOUT_MS;
+  const idleMs = idle ? parseDuration(idle) : null;
+  const config = object([
+    ["session", session],
+    ["namespace", namespace],
+    ["key", key],
+    ["data_root", root],
+    ["ws", endpoint.ws ?? null],
+    ["port", endpoint.port ?? null],
+    ["data_dir", endpoint.dataDir ?? null],
+    ["endpoint_label", endpointLabel(endpoint.ws, endpoint.port)],
+    ["idle_timeout_ms", idleMs !== null && "ms" in idleMs ? idleMs.ms : null],
+    ["debug", Boolean(found.flag("debug"))],
+    ["no_auto_dialog", options.get("no_auto_dialog") ?? false],
+    ["pin_tab", options.get("pin_tab") ?? null],
+    ["for_plugin", process.env.ARDIA_BROWSE_FOR_PLUGIN === "1"],
+    ["owner", sessionOwner(namespace, keySource, session, process.env.ARDIA_BROWSE_FOR_PLUGIN === "1")],
+  ]);
+  const plainOptions: Record<string, unknown> = {};
+  for (const [k, v] of options) plainOptions[k] = typeof v === "bigint" ? Number(v) : v;
+  return {
+    connect: () => ensureSession({ root, key, config, python, call }),
+    options: plainOptions,
+    session,
+    isAuto: auto !== null,
+  };
+}

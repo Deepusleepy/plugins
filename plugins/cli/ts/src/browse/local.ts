@@ -19,7 +19,7 @@ import { ALIASES as READ_ALIASES, flags as readFlags, MAX_STDIN, readLocal, read
 import { run as fetchRun } from "./read/fetch.ts";
 
 export const LOCAL_AUTH = ["save", "list", "show", "delete", "totp"];
-const MAX_SCRIPT_SOURCE = 256 * 1024;
+export const MAX_SCRIPT_SOURCE = 256 * 1024;
 
 export type LiveSession = Record<string, Value> & { key: string; session: string };
 
@@ -166,8 +166,17 @@ export function liveSessions(root: string): LiveSession[] {
   }
 }
 
-function inlineCode(text: string): boolean {
-  return ![".js", ".mjs", ".ts"].some((suffix) => text.endsWith(suffix)) && [" ", ";", "(", "=", "\n"].some((mark) => text.includes(mark));
+const SCRIPT_SUFFIX = /\.(?:js|mjs|cjs|ts)$/u;
+const EXPR_MARKS = [" ", ";", "(", "=", "\n", "+", "*", "{", "[", "`", "'", '"'];
+const REGEX_LITERAL = /^\/[^/\n]+\/[dgimsuvy]*$/u;
+const NUMBER_DIV = /^\d+(?:\.\d+)?\/\d+(?:\.\d+)?$/u;
+const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR", "EISDIR"]);
+
+export function inlineCode(text: string, repl = false): boolean {
+  if (SCRIPT_SUFFIX.test(text)) return false;
+  if (EXPR_MARKS.some((mark) => text.includes(mark))) return true;
+  if (REGEX_LITERAL.test(text) || NUMBER_DIV.test(text)) return true;
+  return repl && !text.includes("/") && !text.includes("$") ? true : repl && /^\$out\d+$/u.test(text);
 }
 
 export function scriptSource(args: string[], cwd: string, expand: (path: string) => string): string {
@@ -215,10 +224,14 @@ export function scriptSource(args: string[], cwd: string, expand: (path: string)
       throw new Usage(`Can't read ${fileArg}: ${strerror(error)}`);
     }
   } else if (first !== undefined && first !== "-") {
+    const repl = Boolean(options["repl"]);
     try {
       source = readFilePath(first);
     } catch (error) {
-      if (!inlineCode(first)) throw new Usage(`Can't read ${first}: ${strerror(error)}`);
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== undefined && !INLINE_READ_ERRORS.has(code)) || !inlineCode(first, repl)) {
+        throw new Usage(`Can't read ${first}: ${strerror(error)}`);
+      }
       source = first;
     }
   } else if (first !== undefined || options["stdin"] || !isatty(0)) source = readStdin(MAX_SCRIPT_SOURCE + 1);

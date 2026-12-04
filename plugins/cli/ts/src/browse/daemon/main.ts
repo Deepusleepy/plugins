@@ -4,7 +4,7 @@ import { isatty } from "node:tty";
 import { LIBC_UNAVAILABLE, LibcUnavailable, loadLibc, nonBlocking } from "../../libc.ts";
 import { reportException } from "../../telemetry.ts";
 import { registerUrlSecrets } from "../endpoint.ts";
-import { PathError } from "../paths.ts";
+import { closeFd, PathError } from "../paths.ts";
 import { seedTokens } from "../tokens.ts";
 import { BadConfig, CONFIG_LIMIT, type DaemonConfig, parseConfig } from "./config.ts";
 import { log } from "./log.ts";
@@ -13,14 +13,33 @@ const REFUSED = "ardia-ts daemon: the browse daemon is started by `ardia browse`
 
 async function readStdin(limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  const buf = Buffer.allocUnsafe(8192);
   let total = 0;
-  for await (const chunk of process.stdin) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-    chunks.push(bytes);
-    total += bytes.length;
+  for (;;) {
+    let n: number;
+    try {
+      n = fs.readSync(0, buf, 0, buf.length, null);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EINTR") continue;
+      if (code === "EAGAIN") {
+        for await (const chunk of process.stdin) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+          chunks.push(bytes);
+          total += bytes.length;
+          if (total > limit) throw new BadConfig("the config on stdin is too large");
+        }
+        process.stdin.destroy();
+        return chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, total);
+      }
+      throw error;
+    }
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    total += n;
     if (total > limit) throw new BadConfig("the config on stdin is too large");
   }
-  return Buffer.concat(chunks);
+  return chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, total);
 }
 
 function writeStderr(text: string): void {
@@ -77,7 +96,6 @@ export async function daemonMain(argv: string[]): Promise<number> {
     writeStderr(`ardia-ts daemon: ${error instanceof BadConfig ? error.message : "the config on stdin isn't UTF-8 JSON"}\n`);
     return 2;
   }
-  process.stdin.destroy();
   for (const fd of [1, 2]) {
     try {
       nonBlocking(fd);
@@ -88,13 +106,32 @@ export async function daemonMain(argv: string[]): Promise<number> {
   log.configure(config.debug);
   process.on("unhandledRejection", (error) => log.exception("a background task failed", error));
   const where = { dataRoot: config.dataRoot, testEndpoint: Boolean(config.ws || config.port) };
+  let readyFd: number | null = null;
+  if (config.readyFd === 3) {
+    try {
+      const stat = fs.fstatSync(3);
+      if (stat.isFIFO() || stat.isSocket()) readyFd = 3;
+    } catch {}
+  }
+  const finishReady = (notify: boolean) => {
+    const fd = readyFd;
+    if (fd === null) return;
+    readyFd = null;
+    if (notify) {
+      try {
+        fs.writeSync(fd, "R");
+      } catch {}
+    }
+    closeFd(fd);
+  };
   const lease = takeLease();
   process.once("exit", () => dropLease(lease));
   try {
     const { Daemon } = await import("./server.ts");
     const daemon = new Daemon(config);
-    return await daemon.run();
+    return await daemon.run(() => finishReady(true));
   } catch (error) {
+    finishReady(false);
     if (error instanceof PathError) {
       log.raw(`ardia browse daemon: ${error.message}\n`);
       return 2;
@@ -103,6 +140,7 @@ export async function daemonMain(argv: string[]): Promise<number> {
     log.exception("the browse daemon failed", error);
     return 1;
   } finally {
+    finishReady(false);
     dropLease(lease);
   }
 }

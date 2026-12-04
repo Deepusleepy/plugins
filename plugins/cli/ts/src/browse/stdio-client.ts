@@ -1,0 +1,768 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { interrupted, interruptSubscription } from "../control.ts";
+import { redactJson, type Secrets } from "../redact.ts";
+import { routedCaller } from "../routed.ts";
+import { type Call, shareable } from "../telemetry.ts";
+import type { Found } from "./args.ts";
+import { parse } from "./commands/parse.ts";
+import { MAX_RESPONSE } from "./exchange.ts";
+import { inlineCode, MAX_SCRIPT_SOURCE } from "./local.ts";
+import { opaqueSlot } from "./opaque.ts";
+import { agentEnv } from "./request.ts";
+import { openPersistentSession, type PersistentSession } from "./serve.ts";
+import { VALUE_FLAGS } from "./tables.ts";
+
+type Link = Awaited<ReturnType<PersistentSession["connect"]>>;
+
+const MAX_LINE = 16 * 1024 * 1024;
+const MAX_REQUEST = 16 * 1024 * 1024;
+const MAX_OUT_QUEUE = 4 * 1024 * 1024;
+const MAX_INFLIGHT = 64;
+const INLINE_READ_ERRORS = new Set(["ENOENT", "ENAMETOOLONG", "ENOTDIR"]);
+const UNSUPPORTED_COMMANDS = new Set(["stdio", "mcp", "daemon", "batch", "install", "update", "cdp", "auth", "doctor", "env", "sessions", "session", "skill"]);
+
+type CallerId = string | number;
+type Slot = { reqId: number; callerId: CallerId; key: string };
+
+function idKey(id: CallerId): string {
+  return typeof id === "string" ? `s:${id}` : `n:${id}`;
+}
+
+function validId(value: unknown): CallerId | null {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return value;
+  return null;
+}
+
+class StdoutWriter {
+  private readonly queue: Buffer[] = [];
+  private queuedBytes = 0;
+  private pressured = false;
+  private draining = false;
+  private broken = false;
+  private waiters: (() => void)[] = [];
+  private readonly secrets: Secrets;
+  private readonly onError: () => void;
+  private readonly onPressure: (paused: boolean) => void;
+
+  constructor(secrets: Secrets, onError: () => void, onPressure: (paused: boolean) => void = () => {}) {
+    this.secrets = secrets;
+    this.onError = onError;
+    this.onPressure = onPressure;
+    process.stdout.on("drain", this.handleDrain);
+    process.stdout.on("error", this.handleError);
+  }
+
+  get isBroken(): boolean {
+    return this.broken;
+  }
+
+  get isPressured(): boolean {
+    return this.pressured;
+  }
+
+  writeLine(obj: Record<string, unknown>): void {
+    if (this.broken) return;
+    const { id, ...rest } = obj;
+    const safeRest = redactJson(this.secrets.redact(JSON.stringify(rest)));
+    const idField = `"id":${JSON.stringify(id ?? null)}`;
+    const text = safeRest.length > 2 ? `{${idField},${safeRest.slice(1)}\n` : `{${idField}}\n`;
+    const buf = Buffer.from(text, "utf8");
+    if (this.draining || this.queue.length > 0) {
+      this.queue.push(buf);
+      this.queuedBytes += buf.length;
+      if (!this.pressured && this.queuedBytes >= MAX_OUT_QUEUE) {
+        this.pressured = true;
+        this.onPressure(true);
+      }
+      return;
+    }
+    this.writeChunk(buf);
+  }
+
+  private writeChunk(buf: Buffer): void {
+    try {
+      const ok = process.stdout.write(buf);
+      if (!ok) this.draining = true;
+    } catch {
+      this.handleError();
+    }
+  }
+
+  private readonly handleDrain = () => {
+    this.draining = false;
+    while (!this.broken && this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      this.queuedBytes = Math.max(0, this.queuedBytes - next.length);
+      if (this.pressured && this.queuedBytes < MAX_OUT_QUEUE / 2) {
+        this.pressured = false;
+        this.onPressure(false);
+      }
+      try {
+        const ok = process.stdout.write(next);
+        if (!ok) {
+          this.draining = true;
+          return;
+        }
+      } catch {
+        this.handleError();
+        return;
+      }
+    }
+    if (this.pressured && this.queuedBytes === 0) {
+      this.pressured = false;
+      this.onPressure(false);
+    }
+    this.notifyWaiters();
+  };
+
+  private readonly handleError = () => {
+    this.broken = true;
+    this.queue.length = 0;
+    this.queuedBytes = 0;
+    this.draining = false;
+    this.notifyWaiters();
+    this.onError();
+  };
+
+  private notifyWaiters(): void {
+    if (!this.draining && this.queue.length === 0) {
+      const copy = this.waiters;
+      this.waiters = [];
+      for (const resolve of copy) resolve();
+    }
+  }
+
+  async flush(): Promise<boolean> {
+    if (this.broken) return false;
+    if (!this.draining && this.queue.length === 0) return true;
+    const keepalive = setInterval(() => {}, 60_000);
+    try {
+      await new Promise<void>((resolve) => {
+        this.waiters.push(resolve);
+      });
+    } finally {
+      clearInterval(keepalive);
+    }
+    return !this.broken;
+  }
+
+  abort(): void {
+    this.broken = true;
+    this.queue.length = 0;
+    this.draining = false;
+    this.notifyWaiters();
+  }
+
+  dispose(): void {
+    process.stdout.removeListener("drain", this.handleDrain);
+    process.stdout.removeListener("error", this.handleError);
+  }
+}
+
+class ChunkLineReader {
+  private chunks: Buffer[] = [];
+  private totalBytes = 0;
+  private oversized = false;
+  private readonly maxBytes: number;
+
+  constructor(maxBytes: number) {
+    this.maxBytes = maxBytes;
+  }
+
+  push(chunk: Buffer): { lines: (Buffer | null)[]; overflowed: boolean } {
+    const lines: (Buffer | null)[] = [];
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf(0x0a, start);
+      if (nl < 0) {
+        const tail = chunk.subarray(start);
+        if (!this.oversized) {
+          if (this.totalBytes + tail.length > this.maxBytes) {
+            this.oversized = true;
+            this.chunks = [];
+            this.totalBytes = 0;
+            return { lines, overflowed: true };
+          }
+          if (tail.length > 0) {
+            this.chunks.push(tail);
+            this.totalBytes += tail.length;
+          }
+        }
+        break;
+      }
+      const part = chunk.subarray(start, nl);
+      start = nl + 1;
+      if (this.oversized) {
+        this.oversized = false;
+        lines.push(null);
+        continue;
+      }
+      if (this.totalBytes + part.length > this.maxBytes) {
+        this.chunks = [];
+        this.totalBytes = 0;
+        lines.push(null);
+        continue;
+      }
+      if (this.chunks.length === 0) {
+        lines.push(part);
+      } else {
+        this.chunks.push(part);
+        lines.push(Buffer.concat(this.chunks, this.totalBytes + part.length));
+        this.chunks = [];
+        this.totalBytes = 0;
+      }
+    }
+    return { lines, overflowed: false };
+  }
+
+  finish(): Buffer | null | undefined {
+    if (this.oversized) {
+      this.oversized = false;
+      return null;
+    }
+    if (this.totalBytes === 0) return undefined;
+    const tail = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
+    this.chunks = [];
+    this.totalBytes = 0;
+    return tail;
+  }
+}
+
+export function unsupportedReason(argv: readonly string[], hasStdin: boolean): string | null {
+  const head = argv[0] ?? "";
+  if (UNSUPPORTED_COMMANDS.has(head)) return `${head} is not supported in stdio mode`;
+  if ((head === "close" || head === "quit" || head === "exit") && argv.slice(1).includes("--all")) return "close --all is not supported in stdio mode";
+  const positionals: string[] = [];
+  for (let i = 1; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    if (head === "fill" && positionals.length === 0 && (arg === "-s" || arg === "--selector" || arg.startsWith("--selector="))) {
+      const val = arg.startsWith("--selector=") ? arg.slice(11) : i + 1 < argv.length ? argv[++i]! : null;
+      if (val !== null) positionals.push(val);
+      continue;
+    }
+    if (opaqueSlot(head, positionals)) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === "--out" || arg.startsWith("--out=") || (arg === "-o" && head !== "diff")) return "--out is not supported in stdio mode";
+    if (VALUE_FLAGS.includes(arg) || arg === "--tab") {
+      if (i + 1 < argv.length) i += 1;
+      continue;
+    }
+    if (!arg.startsWith("-") || arg === "-") positionals.push(arg);
+  }
+  if (head === "notes" && !hasStdin && argv.slice(1).includes("-")) return "stdio mode requires a JSON \"stdin\" string for notes -";
+  if (head === "read" && !hasStdin && argv.slice(1).includes("--stdin")) return "stdio mode requires a JSON \"stdin\" string for read --stdin";
+  return null;
+}
+
+function readScriptFileBounded(rawPath: string, reqCwd: string): string {
+  if (rawPath.includes("\0") || reqCwd.includes("\0")) {
+    const err = new Error("invalid script file path") as NodeJS.ErrnoException;
+    err.code = "EINVAL";
+    throw err;
+  }
+  const expanded = rawPath === "~" ? os.homedir() : rawPath.startsWith("~/") ? path.join(os.homedir(), rawPath.slice(2)) : rawPath;
+  const resolved = path.isAbsolute(expanded)
+    ? expanded
+    : `${reqCwd.endsWith("/") ? reqCwd : `${reqCwd}/`}${expanded}`;
+  const fd = fs.openSync(resolved, "r");
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.isDirectory()) {
+      const err = new Error("Is a directory") as NodeJS.ErrnoException;
+      err.code = "EISDIR";
+      throw err;
+    }
+    const maxBytes = MAX_SCRIPT_SOURCE * 4 + 16;
+    const buf = Buffer.allocUnsafe(Math.min(Math.max(stat.size, 0) + 1, maxBytes));
+    let off = 0;
+    while (off < buf.length) {
+      const n = fs.readSync(fd, buf, off, buf.length - off, null);
+      if (n <= 0) break;
+      off += n;
+    }
+    return buf.subarray(0, off).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function resolveStdioScriptStdin(args: string[], reqCwd: string): string {
+  const [options, positional] = parse(
+    args,
+    {
+      "--timeout": "value",
+      "--stdin": "bool",
+      "--repl": "bool",
+      "--persist": "bool",
+      "--reset": "bool",
+      "--file": "value",
+      "-f": "value",
+      "--eval": "value",
+      "-e": "value",
+      "-c": "value",
+      "--close": "bool",
+      "--ephemeral": "bool",
+      "--cleanup": "bool",
+      "--help": "bool",
+      "-h": "bool",
+    },
+    { "-f": "--file", "-e": "--eval", "-c": "--eval", "--persist": "--repl", "--ephemeral": "--close", "--cleanup": "--close" },
+  );
+  if (options["help"] || options["h"]) return "";
+  if (positional.length > 1) throw new Error("Usage: ardia repl [file.js | '<code>'] [--file path] [--eval code] [--timeout 90s] [--close] [--reset]");
+  const evalCode = options["eval"] as string | undefined;
+  const fileArg = options["file"] as string | undefined;
+  const first = positional[0];
+  let source: string;
+  if (evalCode !== undefined) {
+    source = evalCode;
+  } else if (fileArg !== undefined) {
+    try {
+      source = readScriptFileBounded(fileArg, reqCwd);
+    } catch (error) {
+      throw new Error(`Can't read ${fileArg}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  } else if (first !== undefined && first !== "-") {
+    const repl = Boolean(options["repl"]);
+    try {
+      source = readScriptFileBounded(first, reqCwd);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code !== undefined && !INLINE_READ_ERRORS.has(code)) || !inlineCode(first, repl)) {
+        throw new Error(`Can't read ${first}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      source = first;
+    }
+  } else if (first === "-" || options["stdin"]) {
+    throw new Error("stdio mode requires a JSON \"stdin\" string for script stdin");
+  } else if (options["reset"]) {
+    source = "";
+  } else {
+    throw new Error("ardia repl reads JavaScript from -e, -f, inline code, or a JSON \"stdin\" string in stdio mode");
+  }
+  if ([...source].length > MAX_SCRIPT_SOURCE) throw new Error(`The script is over ${MAX_SCRIPT_SOURCE / 1024} KB`);
+  return source;
+}
+
+export async function runStdio(found: Found, secrets: Secrets, call: Call, python: string | null): Promise<number> {
+  const sessionInfo = await openPersistentSession(found, secrets, call, python);
+  const { options: baseOptions, session, isAuto } = sessionInfo;
+  const envObj: Record<string, unknown> = {};
+  for (const [k, v] of agentEnv()) envObj[k] = v;
+  const callerRaw = routedCaller();
+  const callerObj = callerRaw instanceof Map ? Object.fromEntries(callerRaw) : callerRaw;
+  const tel = shareable();
+
+  let link: Link | null = null;
+  let linkPromise: Promise<Link> | null = null;
+
+  const inFlight = new Map<number, Slot>();
+  const byCallerKey = new Map<string, number>();
+  const preparingByKey = new Map<string, { cancelled: boolean }>();
+  let nextReqId = 1;
+  let nextAutoId = 1;
+  let preparing = 0;
+  let dispatchedCount = 0;
+  let stdinEnded = false;
+  let daemonClosed = false;
+  let finishing = false;
+  let exitCode = 0;
+
+  const stdinReader = new ChunkLineReader(MAX_LINE);
+  const daemonReader = new ChunkLineReader(MAX_RESPONSE);
+
+  let resolveDone!: (code: number) => void;
+  const donePromise = new Promise<number>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const onInterrupt = interruptSubscription();
+  const writer = new StdoutWriter(
+    secrets,
+    () => {
+      void finish(1);
+    },
+    (paused) => {
+      if (finishing) return;
+      if (paused) {
+        process.stdin.pause();
+        link?.pause();
+      } else {
+        if (!stdinEnded) process.stdin.resume();
+        link?.resume();
+      }
+    },
+  );
+
+  const emitUsageError = (id: CallerId | null, message: string, code = "usage_error", exit = 1) => {
+    writer.writeLine({ id, ok: false, exit, code, error: message });
+  };
+
+  const failAllInFlight = (code: string, error: string) => {
+    for (const slot of inFlight.values()) {
+      writer.writeLine({ id: slot.callerId, ok: false, exit: 1, code, error });
+    }
+    inFlight.clear();
+    byCallerKey.clear();
+  };
+
+  const finish = async (code: number) => {
+    if (finishing) {
+      if (code === 130) {
+        exitCode = 130;
+        writer.abort();
+      }
+      return;
+    }
+    finishing = true;
+    exitCode = code;
+    process.stdin.pause();
+    process.stdin.removeListener("data", onStdinData);
+    process.stdin.removeListener("end", onStdinEnd);
+    process.stdin.removeListener("error", onStdinEnd);
+    if (link !== null) link.destroy();
+    const flushed = exitCode === 130 ? true : await writer.flush();
+    onInterrupt(undefined);
+    writer.dispose();
+    if (dispatchedCount > 0) call.metrics.set("stdio_requests", BigInt(dispatchedCount));
+    resolveDone(exitCode === 130 ? 130 : !flushed && exitCode === 0 ? 1 : exitCode);
+  };
+
+  const maybeDrainComplete = () => {
+    if (stdinEnded && preparing === 0 && inFlight.size === 0) void finish(exitCode);
+  };
+
+  const attachLink = (opened: Link) => {
+    link = opened;
+    if (writer.isPressured) opened.pause();
+    opened.onChunk = (chunk: Uint8Array) => {
+      if (finishing) return;
+      const { lines, overflowed } = daemonReader.push(Buffer.from(chunk));
+      if (overflowed) {
+        failAllInFlight("answer_too_large", "the daemon's answer was too large");
+        void finish(1);
+        return;
+      }
+      for (const rawBuf of lines) {
+        if (rawBuf === null) {
+          failAllInFlight("answer_too_large", "the daemon's answer was too large");
+          void finish(1);
+          return;
+        }
+        let reply: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(rawBuf.toString("utf8"));
+          if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+            failAllInFlight("daemon_protocol_error", "the browse daemon sent a malformed reply");
+            void finish(1);
+            return;
+          }
+          reply = parsed as Record<string, unknown>;
+        } catch {
+          failAllInFlight("daemon_protocol_error", "the browse daemon sent invalid JSON");
+          void finish(1);
+          return;
+        }
+        const reqId = typeof reply["req_id"] === "number" ? reply["req_id"] : null;
+        if (reqId === null) {
+          failAllInFlight("daemon_protocol_error", "the browse daemon reply missed req_id");
+          void finish(1);
+          return;
+        }
+        const slot = inFlight.get(reqId);
+        if (slot === undefined) continue;
+        inFlight.delete(reqId);
+        byCallerKey.delete(slot.key);
+        const busyElsewhere = reply["busy_elsewhere"] === true;
+        const exitVal = typeof reply["exit"] === "number" ? reply["exit"] : 0;
+        const outObj: Record<string, unknown> = busyElsewhere
+          ? {
+              id: slot.callerId,
+              ok: false,
+              exit: exitVal === 0 ? 2 : exitVal,
+              code: typeof reply["code"] === "string" ? reply["code"] : "busy_elsewhere",
+              error: "session registry is busy; retry the request",
+            }
+          : { id: slot.callerId, ok: exitVal === 0 };
+        for (const [k, v] of Object.entries(reply)) {
+          if (k !== "req_id" && !(busyElsewhere && (k === "exit" || k === "code"))) outObj[k] = v;
+        }
+        writer.writeLine(outObj);
+        maybeDrainComplete();
+      }
+    };
+    opened.onEnd = () => {
+      if (finishing) return;
+      if (inFlight.size === 0 && !stdinEnded) {
+        opened.onChunk = undefined;
+        opened.onEnd = undefined;
+        opened.destroy();
+        daemonReader.finish();
+        if (link === opened) {
+          link = null;
+          linkPromise = null;
+        }
+        return;
+      }
+      daemonClosed = true;
+      const hadInFlight = inFlight.size > 0;
+      failAllInFlight("daemon_gone", "the browse daemon disconnected");
+      void finish(hadInFlight || !stdinEnded ? 1 : 0);
+    };
+  };
+
+  const ensureConnected = async (): Promise<Link> => {
+    if (link !== null) return link;
+    if (linkPromise === null) {
+      linkPromise = sessionInfo
+        .connect()
+        .then((opened) => {
+          if (finishing) {
+            opened.destroy();
+            throw new Error("stdio closed");
+          }
+          attachLink(opened);
+          return opened;
+        })
+        .catch((error) => {
+          linkPromise = null;
+          throw error;
+        });
+    }
+    return linkPromise;
+  };
+
+  const dispatchCancel = (cancelVal: unknown): void => {
+    const cancelId = validId(cancelVal);
+    if (cancelId === null) {
+      emitUsageError(null, "cancel requires a string or integer id");
+      return;
+    }
+    const key = idKey(cancelId);
+    const prep = preparingByKey.get(key);
+    if (prep !== undefined) {
+      prep.cancelled = true;
+      return;
+    }
+    const targetReq = byCallerKey.get(key);
+    if (targetReq !== undefined && link !== null) {
+      link.send(Buffer.from(`${JSON.stringify({ cancel: targetReq })}\n`, "utf8"));
+    }
+  };
+
+  const handleRequestLine = (raw: string): Promise<void> | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      emitUsageError(null, "invalid JSON line on stdin");
+      return null;
+    }
+
+    let callerId: CallerId | null = null;
+    let argvRaw: unknown;
+    let reqStdin: string | null = null;
+    let reqCwd = process.cwd();
+    const reqOptions: Record<string, unknown> = { ...baseOptions, _session: session };
+
+    if (Array.isArray(parsed)) {
+      argvRaw = parsed;
+    } else if (parsed !== null && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      if ("cancel" in obj) {
+        dispatchCancel(obj["cancel"]);
+        return null;
+      }
+      if (obj["id"] !== undefined && obj["id"] !== null) {
+        callerId = validId(obj["id"]);
+        if (callerId === null) {
+          emitUsageError(null, "id must be a string or safe integer");
+          return null;
+        }
+      }
+      argvRaw = obj["argv"];
+      if (obj["stdin"] !== undefined && obj["stdin"] !== null) {
+        if (typeof obj["stdin"] !== "string") {
+          emitUsageError(callerId, "stdin must be a string or null");
+          return null;
+        }
+        reqStdin = obj["stdin"];
+      }
+      if (obj["cwd"] !== undefined && obj["cwd"] !== null) {
+        if (typeof obj["cwd"] !== "string" || !obj["cwd"] || obj["cwd"].includes("\0")) {
+          emitUsageError(callerId, "cwd must be a non-empty string");
+          return null;
+        }
+        reqCwd = obj["cwd"];
+      }
+      for (const flagName of ["json", "full", "no_changes", "no_text"] as const) {
+        if (typeof obj[flagName] === "boolean") reqOptions[flagName] = obj[flagName];
+      }
+    } else {
+      emitUsageError(null, "each stdin line must be a JSON object or argv array");
+      return null;
+    }
+
+    if (!Array.isArray(argvRaw) || argvRaw.length === 0 || !argvRaw.every((item) => typeof item === "string")) {
+      emitUsageError(callerId, "argv must be a non-empty array of strings");
+      return null;
+    }
+
+    let argv = argvRaw as string[];
+    const unsupported = unsupportedReason(argv, reqStdin !== null);
+    if (unsupported !== null) {
+      emitUsageError(callerId, unsupported);
+      return null;
+    }
+
+    let effectiveId: CallerId;
+    if (callerId !== null) {
+      effectiveId = callerId;
+    } else {
+      while (byCallerKey.has(idKey(nextAutoId)) || preparingByKey.has(idKey(nextAutoId))) nextAutoId += 1;
+      effectiveId = nextAutoId++;
+    }
+    const key = idKey(effectiveId);
+    if (byCallerKey.has(key) || preparingByKey.has(key)) {
+      emitUsageError(effectiveId, "duplicate in-flight request id");
+      return null;
+    }
+    if (inFlight.size + preparingByKey.size >= MAX_INFLIGHT) {
+      emitUsageError(effectiveId, "too many concurrent requests (max 64)", "busy", 2);
+      return null;
+    }
+
+    if (argv[0] === "repl") argv = ["script", "--repl", ...argv.slice(1)];
+    if (argv[0] === "script" && argv.slice(1).some((arg) => arg === "--repl" || arg === "--persist") && reqOptions["content_boundaries"] !== true) {
+      reqOptions["compact_boundaries"] = true;
+    }
+    if (argv[0] === "script" && reqStdin === null) {
+      try {
+        reqStdin = resolveStdioScriptStdin(argv.slice(1), reqCwd);
+      } catch (error) {
+        emitUsageError(effectiveId, error instanceof Error ? error.message : String(error));
+        return null;
+      }
+    }
+
+    const prepState = { cancelled: false };
+    preparingByKey.set(key, prepState);
+    const sendTask = async (): Promise<void> => {
+      let activeLink: Link | null = null;
+      try {
+        while (!finishing && !daemonClosed && !prepState.cancelled) {
+          const candidate = await ensureConnected();
+          if (link === candidate) {
+            activeLink = candidate;
+            break;
+          }
+        }
+      } catch (error) {
+        preparingByKey.delete(key);
+        if (prepState.cancelled) {
+          writer.writeLine({ id: effectiveId, ok: false, exit: 130, out: "", err: "cancelled\n", code: "interrupted" });
+          return;
+        }
+        if (!finishing) emitUsageError(effectiveId, error instanceof Error ? error.message : String(error), "daemon_gone", 1);
+        return;
+      }
+      preparingByKey.delete(key);
+      if (daemonClosed && !finishing) {
+        emitUsageError(effectiveId, "the browse daemon disconnected", "daemon_gone", 1);
+        return;
+      }
+      if (finishing || daemonClosed) return;
+      if (prepState.cancelled) {
+        writer.writeLine({ id: effectiveId, ok: false, exit: 130, out: "", err: "cancelled\n", code: "interrupted" });
+        return;
+      }
+      if (activeLink === null || link !== activeLink) {
+        emitUsageError(effectiveId, "the browse daemon disconnected", "daemon_gone", 1);
+        return;
+      }
+      if (inFlight.size >= MAX_INFLIGHT) {
+        emitUsageError(effectiveId, "too many concurrent requests (max 64)", "busy", 2);
+        return;
+      }
+
+      const reqId = nextReqId++;
+      const wire: Record<string, unknown> = {
+        keep_alive: true,
+        req_id: reqId,
+        argv,
+        options: reqOptions,
+        cwd: reqCwd,
+        env: envObj,
+        stdin: reqStdin,
+        telemetry: tel,
+        caller: callerObj,
+      };
+      if (isAuto) wire["thin_auto"] = true;
+      const wireBuf = Buffer.from(`${JSON.stringify(wire)}\n`, "utf8");
+      if (wireBuf.length > MAX_REQUEST) {
+        emitUsageError(effectiveId, "request exceeds maximum wire size");
+        return;
+      }
+
+      inFlight.set(reqId, { reqId, callerId: effectiveId, key });
+      byCallerKey.set(key, reqId);
+      dispatchedCount += 1;
+      activeLink.send(wireBuf);
+    };
+    return sendTask();
+  };
+
+  const enqueueLine = (rawBuf: Buffer | null) => {
+    if (rawBuf === null) {
+      emitUsageError(null, "request line exceeds maximum size");
+      return;
+    }
+    if (finishing || daemonClosed) return;
+    const line = rawBuf.toString("utf8");
+    const task = handleRequestLine(line);
+    if (task === null) {
+      maybeDrainComplete();
+      return;
+    }
+    preparing += 1;
+    void task.finally(() => {
+      preparing -= 1;
+      maybeDrainComplete();
+    });
+  };
+
+  const onStdinData = (chunk: Buffer) => {
+    if (finishing || daemonClosed) return;
+    const { lines } = stdinReader.push(chunk);
+    for (const rawBuf of lines) enqueueLine(rawBuf);
+  };
+
+  const onStdinEnd = () => {
+    if (finishing) return;
+    const tail = stdinReader.finish();
+    if (tail !== undefined) enqueueLine(tail);
+    stdinEnded = true;
+    maybeDrainComplete();
+  };
+
+  onInterrupt(() => void finish(130));
+  if (interrupted()) {
+    void finish(130);
+    return donePromise;
+  }
+
+  process.stdin.on("data", onStdinData);
+  process.stdin.on("end", onStdinEnd);
+  process.stdin.on("error", onStdinEnd);
+  process.stdin.resume();
+
+  return donePromise;
+}
