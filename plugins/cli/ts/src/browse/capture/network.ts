@@ -452,6 +452,7 @@ function contentTypeOf(route: Route, body: string): string {
 }
 
 export async function handlePaused(ctx: Ctx, page: Page, params: Json): Promise<void> {
+  if (page.fetchGuarded) return;
   const request = record(params["request"]);
   const url = text(request["url"] ?? "");
   const kind = pyLower(text(params["resourceType"] ?? ""));

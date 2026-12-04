@@ -15,8 +15,22 @@ const SUN_PATH_MAX = LINUX ? 107 : 104;
 const MAX_LINE = 4 * 1024 * 1024;
 const POOL_IDLE_MS = 500;
 const MAX_INFLIGHT = 24;
-const POOLABLE_CONTROL = new Set(["windows", "methods", "control.devtoolsEndpoint", "tabs.diagnostics"]);
-const IDEMPOTENT_CONTROL = new Set(["windows", "methods", "control.devtoolsEndpoint"]);
+const POOLABLE_CONTROL = new Set([
+  "windows",
+  "methods",
+  "control.devtoolsEndpoint",
+  "tabs.diagnostics",
+  "devtools.styles",
+  "devtools.issues",
+  "devtools.causeChainFunction",
+]);
+const IDEMPOTENT_CONTROL = new Set([
+  "windows",
+  "methods",
+  "control.devtoolsEndpoint",
+  "devtools.styles",
+  "devtools.causeChainFunction",
+]);
 
 type PendingCall = {
   resolve: (value: unknown) => void;
@@ -32,6 +46,8 @@ class ControlConn {
   private greeted = false;
   private closed = false;
   private nextId = 2;
+  private reserved = 0;
+  private readonly serverPending = new Set<number>();
   private readonly pending = new Map<number, PendingCall>();
   private readonly waitingHello: { resolve: () => void; reject: (error: Error) => void }[] = [];
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -70,8 +86,11 @@ class ControlConn {
     return !this.closed && !this.socket.destroyed;
   }
 
-  get hasCapacity(): boolean {
-    return this.alive && this.pending.size + this.waitingHello.length < MAX_INFLIGHT;
+  tryReserve(): boolean {
+    if (!this.alive || this.reserved + this.serverPending.size >= MAX_INFLIGHT) return false;
+    this.reserved += 1;
+    this.bumpRef();
+    return true;
   }
 
   get wasGreeted(): boolean {
@@ -83,7 +102,7 @@ class ControlConn {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
-    if (this.pending.size === 0 && this.waitingHello.length === 0) {
+    if (this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) {
       this.socket.unref();
       this.idleTimer = setTimeout(() => this.destroy(), POOL_IDLE_MS);
       this.idleTimer.unref();
@@ -95,11 +114,11 @@ class ControlConn {
   private onData(chunk: Buffer): void {
     if (this.closed) return;
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    if (this.buffer.length > MAX_LINE) {
-      this.failAll(new ControlRefused("too_long", "the control socket's answer is too long"));
-      return;
-    }
     for (let at = this.buffer.indexOf(0x0a); at >= 0; at = this.buffer.indexOf(0x0a)) {
+      if (at > MAX_LINE) {
+        this.failAll(new ControlRefused("too_long", "the control socket's answer is too long"));
+        return;
+      }
       const line = this.buffer.subarray(0, at).toString("utf8");
       this.buffer = this.buffer.subarray(at + 1);
       let reply: Record<string, unknown>;
@@ -124,6 +143,7 @@ class ControlConn {
         for (const waiter of waiters) waiter.resolve();
         this.bumpRef();
       } else if (this.greeted && typeof reply["id"] === "number") {
+        this.serverPending.delete(reply["id"]);
         const call = this.pending.get(reply["id"]);
         if (call === undefined) continue;
         this.pending.delete(reply["id"]);
@@ -139,11 +159,16 @@ class ControlConn {
         }
       }
     }
+    if (!this.closed && this.buffer.length > MAX_LINE) {
+      this.failAll(new ControlRefused("too_long", "the control socket's answer is too long"));
+    }
   }
 
   private failAll(error: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.reserved = 0;
+    this.serverPending.clear();
     if (this.idleTimer !== null) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -184,11 +209,11 @@ class ControlConn {
       };
       const onAbort = () => {
         done(new Cancelled());
-        if (this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
+        if (this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
       };
       const timer = setTimeout(() => {
         done(new ControlRefused("timeout", `the control socket didn't answer ${method} in time`));
-        if (this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
+        if (this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
       }, timeoutMs);
       const entry = { resolve: () => done(null), reject: (error: Error) => done(error) };
       this.waitingHello.push(entry);
@@ -197,25 +222,55 @@ class ControlConn {
     });
   }
 
-  async request(method: string, params: Record<string, unknown> | null, timeout: number, signal: AbortSignal | null): Promise<unknown> {
-    const deadline = performance.now() + timeout * 1000;
-    await this.awaitGreeting(Math.max(1, deadline - performance.now()), signal, method);
-    if (signal?.aborted) throw new Cancelled();
-    if (this.closed) throw new ControlRefused("unreachable", "the control socket closed");
+  async request(
+    method: string,
+    params: Record<string, unknown> | null,
+    timeout: number,
+    signal: AbortSignal | null,
+    alreadyReserved = false,
+    deadline = performance.now() + timeout * 1000,
+  ): Promise<unknown> {
+    let held = alreadyReserved;
+    if (!held) {
+      this.reserved += 1;
+      held = true;
+      this.bumpRef();
+    }
+    const releaseReserved = () => {
+      if (held) {
+        held = false;
+        if (this.reserved > 0) this.reserved -= 1;
+      }
+    };
+    try {
+      const helloLeft = deadline - performance.now();
+      if (helloLeft <= 0) throw new ControlRefused("timeout", `the control socket didn't answer ${method} in time`);
+      await this.awaitGreeting(helloLeft, signal, method);
+      if (signal?.aborted) throw new Cancelled();
+      if (this.closed) throw new ControlRefused("unreachable", "the control socket closed");
+      if (deadline <= performance.now()) throw new ControlRefused("timeout", `the control socket didn't answer ${method} in time`);
+    } catch (error) {
+      releaseReserved();
+      if (!this.closed && this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
+      else if (!this.closed) this.bumpRef();
+      throw error;
+    }
     const id = this.nextId++;
     const left = Math.max(1, deadline - performance.now());
+    this.serverPending.add(id);
+    releaseReserved();
     return new Promise<unknown>((resolve, reject) => {
       const onAbort = () => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
-        if (this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
+        if (this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
         else this.bumpRef();
         reject(new Cancelled());
       };
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
         signal?.removeEventListener("abort", onAbort);
-        if (this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
+        if (this.reserved === 0 && this.pending.size === 0 && this.waitingHello.length === 0) this.destroy();
         else this.bumpRef();
         reject(new ControlRefused("timeout", `the control socket didn't answer ${method} in time`));
       }, left);
@@ -321,34 +376,37 @@ export async function controlCall(
   if (stat === "unsafe") throw new ControlRefused("unsafe", "the control socket isn't a socket the user owns");
   const key = `${file}\0${caller === null ? "" : JSON.stringify(wire(caller))}`;
   const poolable = POOLABLE_CONTROL.has(method) && !(method === "tabs.diagnostics" && params?.["clear"]);
-  const openConn = (freshStat: { dev: number; ino: number }): { conn: ControlConn; reused: boolean; dedicated: boolean } => {
+  const deadline = performance.now() + timeout * 1000;
+  const openConn = (freshStat: { dev: number; ino: number }): { conn: ControlConn; reused: boolean; dedicated: boolean; reserved: boolean } => {
     if (!poolable) {
       const dedicated = new ControlConn(key, file, freshStat.dev, freshStat.ino, caller, () => {});
-      return { conn: dedicated, reused: false, dedicated: true };
+      return { conn: dedicated, reused: false, dedicated: true, reserved: dedicated.tryReserve() };
     }
     const existing = controlPool.get(key);
     if (existing !== undefined && existing.alive && existing.dev === freshStat.dev && existing.ino === freshStat.ino) {
-      if (existing.hasCapacity) return { conn: existing, reused: true, dedicated: false };
+      if (existing.tryReserve()) return { conn: existing, reused: true, dedicated: false, reserved: true };
       const overflow = new ControlConn(key, file, freshStat.dev, freshStat.ino, caller, () => {});
-      return { conn: overflow, reused: false, dedicated: true };
+      return { conn: overflow, reused: false, dedicated: true, reserved: overflow.tryReserve() };
     }
     if (existing !== undefined) existing.destroy();
     const created = new ControlConn(key, file, freshStat.dev, freshStat.ino, caller, () => {
       if (controlPool.get(key) === created) controlPool.delete(key);
     });
     controlPool.set(key, created);
-    return { conn: created, reused: false, dedicated: false };
+    return { conn: created, reused: false, dedicated: false, reserved: created.tryReserve() };
   };
-  const { conn, reused, dedicated } = openConn(stat);
+  const { conn, reused, dedicated, reserved } = openConn(stat);
   try {
-    return await conn.request(method, params, timeout, signal);
+    return await conn.request(method, params, timeout, signal, reserved, deadline);
   } catch (error) {
     if (reused && conn.wasGreeted && IDEMPOTENT_CONTROL.has(method) && error instanceof ControlRefused && error.code === "unreachable" && !signal?.aborted) {
+      if (deadline <= performance.now()) throw new ControlRefused("timeout", `the control socket didn't answer ${method} in time`);
       const freshStat = socketStat(file);
       if (typeof freshStat === "string") throw error;
+      if (deadline <= performance.now()) throw new ControlRefused("timeout", `the control socket didn't answer ${method} in time`);
       const next = openConn(freshStat);
       try {
-        return await next.conn.request(method, params, timeout, signal);
+        return await next.conn.request(method, params, timeout, signal, next.reserved, deadline);
       } finally {
         if (next.dedicated) next.conn.destroy();
       }

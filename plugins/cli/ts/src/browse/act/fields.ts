@@ -50,7 +50,7 @@ export type Item = { text: string; exact?: string[]; pieces?: string[] };
 export type Guard = (() => Promise<void>) | null;
 export type Stored = string | Record<string, unknown> | null;
 
-export const FIELD_FACTS = "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden' })";
+export const FIELD_FACTS = "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id: el.getAttribute('id') || '', name: el.getAttribute('name') || '', placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' } })";
 
 export async function fieldFacts(page: Page, element: Element): Promise<Record<string, unknown>> {
   const facts = asRecord(await page.call(FIELD_FACTS, [element], { frame: element.frame, read: true }));
@@ -151,31 +151,20 @@ async function overlayAfterOpening(page: Page, element: Element, humanize: boole
   return poll(() => overlayInput(page, element), OVERLAY_WAIT);
 }
 
-export async function fill(page: Page, given: Element, text: string, humanize: boolean, guard: Guard = null, known: Record<string, unknown> | null = null): Promise<Filled> {
+async function fillStandard(
+  page: Page,
+  given: Element,
+  text: string,
+  humanize: boolean,
+  guard: Guard,
+  initialFacts: Record<string, unknown>,
+  initialRetargeted: boolean,
+  initialSecret: boolean,
+  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+): Promise<Filled> {
   let element = given;
-  let facts = known ?? (await info(page, element));
-  if (facts["disabled"]) {
-    await waitEnabled(page, element);
-    facts = await info(page, element);
-  }
-  if (facts["tag"] === "select" && guard === null) return [false, await pickOption(page, element, text), null];
-  let retargeted = false;
-  let secret = secretField(facts);
-  if (!facts["editable"] || facts["disabled"]) {
-    const cell = guard === null ? await cellOf(page, element) : null;
-    if (cell !== null) return [false, await fillCell(page, element, cell, text, humanize), null];
-    const opened = guard === null ? await overlayAfterOpening(page, element, humanize) : null;
-    if (opened === null) throw new BrowseError(await notEditableMessage(page, element), null, "not_editable");
-    flag("fill_followed_focus", true);
-    element = opened;
-    retargeted = true;
-    facts = await info(page, element);
-    secret ||= secretField(facts);
-  }
-  if (facts["tag"] === "input" && SET_DIRECTLY.has(String(facts["type"]))) {
-    const hidden = await latchSecret(page, element, secret);
-    return [retargeted, await setValue(page, element, String(facts["type"]), text, hidden), null];
-  }
+  let facts = initialFacts;
+  let secret = initialSecret;
   const loader = page.loader(element.frame);
   await focusField(page, element, facts, humanize, true);
   let replaced: boolean;
@@ -185,15 +174,60 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
     flag("fill_followed_focus", true);
     element = followed;
     replaced = true;
-    facts = await info(page, element);
+    facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+    secret ||= secretField(facts);
+  } else if (replaced && assertTarget !== null) {
+    facts = await fieldFacts(page, element);
     secret ||= secretField(facts);
   }
-  retargeted = retargeted || replaced;
+  if (replaced && assertTarget !== null) assertTarget(facts);
+  const retargeted = initialRetargeted || replaced;
   secret = await latchSecret(page, element, secret);
   await clearField(page, element, humanize);
   if (text && insertsAtOnce(facts, humanize, guard)) await insertThenFinalKey(page, element, text);
   else if (text) await typeInto(page, element, text, humanize, guard);
   return [retargeted, null, text ? await readBack(page, element, text, secret) : null];
+}
+
+export async function fill(
+  page: Page,
+  given: Element,
+  text: string,
+  humanize: boolean,
+  guard: Guard = null,
+  known: Record<string, unknown> | null = null,
+  initialSecret = false,
+  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+): Promise<Filled> {
+  let element = given;
+  let facts = known ?? (await info(page, element));
+  if (facts["disabled"]) {
+    await waitEnabled(page, element);
+    facts = await info(page, element);
+  }
+  if (facts["tag"] === "select" && guard === null) return [false, await pickOption(page, element, text), null];
+  let retargeted = false;
+  let secret = initialSecret || secretField(facts);
+  if (!facts["editable"] || facts["disabled"]) {
+    const cell = guard === null ? await cellOf(page, element) : null;
+    if (cell !== null) return [false, await fillCell(page, element, cell, text, humanize), null];
+    const opened = guard === null ? await overlayAfterOpening(page, element, humanize) : null;
+    if (opened === null) throw new BrowseError(await notEditableMessage(page, element), null, "not_editable");
+    flag("fill_followed_focus", true);
+    element = opened;
+    retargeted = true;
+    facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+    if (assertTarget !== null) assertTarget(facts);
+    secret ||= secretField(facts);
+  }
+  if (facts["tag"] === "input" && SET_DIRECTLY.has(String(facts["type"]))) {
+    const hidden = await latchSecret(page, element, secret);
+    return [retargeted, await setValue(page, element, String(facts["type"]), text, hidden), null];
+  }
+  if (guard === null && plainBatchField(facts, humanize)) {
+    return fillPlainFast(page, element, text, facts, retargeted, secret, assertTarget);
+  }
+  return fillStandard(page, element, text, humanize, guard, facts, retargeted, secret, assertTarget);
 }
 
 const BATCH_POST_FOCUS = `(el, initialText) => {
@@ -277,18 +311,17 @@ function plainBatchField(facts: Record<string, unknown>, humanize: boolean): boo
   return facts["tag"] === "input" && INSERTED_INPUT_TYPES.has(String(facts["type"] || "text"));
 }
 
-export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>): Promise<boolean> {
-  if (!plainBatchField(known, humanize)) {
-    const [retargeted] = await fill(page, given, text, humanize, null, known);
-    return retargeted;
-  }
+async function fillPlainFast(
+  page: Page,
+  given: Element,
+  text: string,
+  known: Record<string, unknown>,
+  retargeted: boolean,
+  initialSecret: boolean,
+  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+): Promise<Filled> {
   const loader = page.loader(given.frame);
   await focusField(page, given, known, false, true);
-  let visibleChecked = false;
-  if (text) {
-    await page.requireVisible();
-    visibleChecked = true;
-  }
   const split = text ? splitFinal(text) : null;
   const firstChunk = !text ? "" : split === null ? text : split[0] || split[1];
   let probe: Record<string, unknown>;
@@ -296,40 +329,36 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
     probe = asRecord(await page.call(BATCH_POST_FOCUS, [given, firstChunk], { frame: given.frame }));
   } catch (error) {
     if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
-    const [retargeted] = await fill(page, given, text, false, null, known);
-    return retargeted;
+    return fillStandard(page, given, text, false, null, known, retargeted, initialSecret, assertTarget);
   }
   if (!probe["connected"] || probe["overlay"]) {
     let element = given;
     let replaced = false;
     let facts = known;
-    let secret = secretField(facts);
+    let secret = initialSecret || secretField(facts);
     if (!probe["connected"]) [element, replaced] = await settleFocus(page, element, loader);
     const followed = await overlayInput(page, element);
     if (followed !== null) {
       flag("fill_followed_focus", true);
       element = followed;
       replaced = true;
-      facts = await info(page, element);
+      facts = assertTarget !== null ? await fieldFacts(page, element) : await info(page, element);
+      secret ||= secretField(facts);
+    } else if (replaced && assertTarget !== null) {
+      facts = await fieldFacts(page, element);
       secret ||= secretField(facts);
     }
+    if (replaced && assertTarget !== null) assertTarget(facts);
     secret = await latchSecret(page, element, secret);
     await clearField(page, element, false);
     if (text && insertsAtOnce(facts, false, null)) await insertThenFinalKey(page, element, text);
     else if (text) await typeInto(page, element, text, false, null);
-    if (text) await readBack(page, element, text, secret);
-    return replaced;
+    return [retargeted || replaced, null, text ? await readBack(page, element, text, secret) : null];
   }
-  const secret = secretField(known) || probe["secret"] === true || isSecret(page.state, page, given.frame, loader, given.backendId);
+  const secret = initialSecret || secretField(known) || probe["secret"] === true || isSecret(page.state, page, given.frame, loader, given.backendId);
   if (secret) markSecret(page.state, page, given.frame, loader, given.backendId);
   const needsFocus = Boolean(probe["hasValue"]) || Boolean(text);
-  if (needsFocus && !visibleChecked) {
-    await page.requireVisible();
-    visibleChecked = true;
-    await refuseMovedFocus(page, given, "");
-  } else if (needsFocus && probe["holdsFocus"] !== true) {
-    throwMovedFocus(given, "");
-  }
+  if (needsFocus && probe["holdsFocus"] !== true) throwMovedFocus(given, "");
   let primed = asRecord(probe["counts"]) as Counts;
   let textReady = probe["textReady"] === true;
   const input = inputOf(page);
@@ -338,7 +367,11 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
     await expectInput(
       page,
       given.frame,
-      () => input.gesture("clear", () => input.pressCombo("Meta+a", false, false, false, false), { allowHidden: true }),
+      () =>
+        input.gesture("clear", async () => {
+          await refuseMovedFocus(page, given, "");
+          await input.pressCombo("Meta+a", false, false, false, false);
+        }),
       { keydown: 2 },
       "Select all",
       given,
@@ -356,7 +389,6 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
       "Backspace",
       given,
     );
-    if (text) await page.requireVisible();
     const afterClear = asRecord(await page.call(BATCH_AFTER_CLEAR, [given, firstChunk], { frame: given.frame }));
     const held = asRecord(afterClear["held"]);
     if (held["text"]) throw new BrowseError(`Couldn't clear ${given.label}; it still holds text`);
@@ -365,21 +397,24 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
     primed = asRecord(afterClear["counts"]) as Counts;
     textReady = afterClear["textReady"] === true;
   }
-  if (!text) return false;
+  if (!text) return [retargeted, null, null];
   if (split === null) {
     flag("fill_inserted_text", true);
     await expectInput(
       page,
       given.frame,
-      () => input.gesture("fill", () => page.send("Input.insertText", { text }, { inputEvent: true }), { allowHidden: true }),
+      () =>
+        input.gesture("fill", async () => {
+          await refuseMovedFocus(page, given, "");
+          return page.send("Input.insertText", { text }, { inputEvent: true });
+        }),
       { "beforeinput|input": 1 },
       "The text insert",
       given,
       primed,
       primedTextInserted(page, frame, text, textReady),
     );
-    await readBack(page, given, text, secret);
-    return false;
+    return [retargeted, null, await readBack(page, given, text, secret)];
   }
   const [head, last] = split;
   const keyboard = input.keyboard();
@@ -388,14 +423,17 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
     await expectInput(
       page,
       given.frame,
-      () => input.gesture("fill", () => page.send("Input.insertText", { text: head }, { inputEvent: true }), { allowHidden: true }),
+      () =>
+        input.gesture("fill", async () => {
+          await refuseMovedFocus(page, given, "");
+          return page.send("Input.insertText", { text: head }, { inputEvent: true });
+        }),
       { "beforeinput|input": 1 },
       "The text insert",
       given,
       primed,
       primedTextInserted(page, frame, head, textReady),
     );
-    await page.requireVisible();
     let beforeFinal: Record<string, unknown>;
     try {
       beforeFinal = asRecord(await page.call(BATCH_BEFORE_FINAL, [given, last], { frame: given.frame }));
@@ -411,15 +449,24 @@ export async function fillBatchField(page: Page, given: Element, text: string, h
   await expectInput(
     page,
     given.frame,
-    () => input.gesture("fill", () => keyboard.typeText(last, false, false), { allowHidden: true }),
+    () =>
+      input.gesture("fill", async () => {
+        await refuseMovedFocus(page, given, head);
+        await page.requireVisible();
+        await keyboard.typeText(last, false, false);
+      }),
     { keydown: 1, keyup: 1 },
     "The last keystroke",
     given,
     primed,
     primedTextInserted(page, frame, last, textReady),
   );
-  await readBack(page, given, text, secret);
-  return false;
+  return [retargeted, null, await readBack(page, given, text, secret)];
+}
+
+export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>): Promise<boolean> {
+  const [retargeted] = await fill(page, given, text, humanize, null, known);
+  return retargeted;
 }
 
 export function insertsAtOnce(facts: Record<string, unknown>, humanize: boolean, guard: Guard): boolean {

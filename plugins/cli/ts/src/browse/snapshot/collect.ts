@@ -110,13 +110,17 @@ export async function boxless(page: Page, frame: string): Promise<Set<number>> {
 }
 
 export async function linkUrls(page: Page, nodes: readonly Node[], frame: string): Promise<void> {
-  const links = [...walk(nodes)].filter((node) => node.role === "link" && node.backend !== null && node.frame === frame);
-  await settledAll(
-    links.map(async (node) => {
-      const element = await page.resolveBackend(node.backend as number, frame, "link");
-      if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
-    }),
-  );
+  const seen = new Set<Node>();
+  const links: Node[] = [];
+  for (const node of walk(nodes)) {
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (node.role === "link" && node.backend !== null && node.frame === frame) links.push(node);
+  }
+  await mapLimited(links, 16, async (node) => {
+    const element = await page.resolveBackend(node.backend as number, frame, "link");
+    if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
+  });
 }
 
 export type CollectOptions = { modal?: boolean; visible?: boolean; cached?: boolean };
@@ -143,6 +147,7 @@ type DomEpoch = {
 };
 
 type CachedSnapshot = {
+  state: State;
   nodes: Node[];
   title: string | undefined;
   info: Collected | null;
@@ -159,27 +164,40 @@ const snapshotCache = new WeakMap<Page, Map<string, CachedSnapshot>>();
 
 const DOM_EPOCH_PROBE = `() => {
   const key = "__ardiaDomEpoch";
+  const seqKey = "__ardiaDomEpochSeq";
   let state = globalThis[key];
   if (!state) {
-    const next = { epoch: 1 };
+    const base = (Number(globalThis[seqKey]) || 0) + 1000000;
+    globalThis[seqKey] = base;
+    const next = { epoch: base + 1, timer: 0 };
     const bump = () => { next.epoch += 1; };
+    const events = ["input", "change", "focus", "blur", "toggle", "scroll", "resize", "hashchange", "popstate", "transitionend", "animationend", "load", "pointerover", "play", "pause", "ended"];
     try {
       const obs = new MutationObserver(bump);
       obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
-      for (const ev of ["input", "change", "focus", "blur", "toggle", "scroll", "resize", "hashchange", "popstate"]) {
-        window.addEventListener(ev, bump, { capture: true, passive: true });
-      }
+      for (const ev of events) window.addEventListener(ev, bump, { capture: true, passive: true });
       next.obs = obs;
+      next.stop = () => {
+        try { obs.disconnect(); } catch {}
+        for (const ev of events) {
+          try { window.removeEventListener(ev, bump, { capture: true }); } catch {}
+        }
+        try { delete globalThis[key]; } catch {}
+      };
     } catch {
       return null;
     }
-    Object.defineProperty(globalThis, key, { value: next });
+    Object.defineProperty(globalThis, key, { value: next, configurable: true });
     state = next;
   }
+  if (state.timer) clearTimeout(state.timer);
+  state.timer = setTimeout(() => { state.stop && state.stop(); }, 6000);
+  if (typeof document.getAnimations === "function" && document.getAnimations().length > 0) return null;
   const all = document.querySelectorAll("*");
   if (all.length > 4000) return null;
   for (let i = 0; i < all.length; i += 1) {
-    if (all[i].shadowRoot) return null;
+    const el = all[i];
+    if (el.shadowRoot || (el.localName && el.localName.includes("-"))) return null;
   }
   const fields = document.querySelectorAll("input,textarea,select");
   let formHash = 2166136261;
@@ -188,7 +206,8 @@ const DOM_EPOCH_PROBE = `() => {
   } else {
     for (let i = 0; i < fields.length; i += 1) {
       const el = fields[i];
-      const s = (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + "|" + (el.selectedIndex ?? -1) + "|" + (el.disabled ? "1" : "0");
+      const sel = el.multiple && el.selectedOptions ? Array.from(el.selectedOptions, (o) => o.index).join(",") : String(el.selectedIndex ?? -1);
+      const s = (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + (el.indeterminate ? "m" : "") + "|" + sel + "|" + (el.disabled ? "1" : "0");
       for (let j = 0; j < s.length; j += 1) {
         formHash ^= s.charCodeAt(j);
         formHash = Math.imul(formHash, 16777619) >>> 0;
@@ -522,15 +541,20 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const cacheKey = options.cached ? JSON.stringify([frame, selector, cursor, Boolean(options.modal), Boolean(options.visible)]) : null;
   const startMutationEpoch = page.mutationEpoch;
   const startSecretVer = secretVersion(state);
+  const startLoader = page.loader(frame);
+  const startSession = page.frameSessions.get(frame) ?? null;
   let beforeDomEpoch: DomEpoch | null = null;
   if (cacheKey !== null && page.frames.size <= 1) {
     beforeDomEpoch = await probeDomEpoch(page, frame);
     const cached = snapshotCache.get(page)?.get(cacheKey);
     if (
       cached !== undefined &&
+      cached.state === state &&
       beforeDomEpoch !== null &&
-      cached.loader === page.loader(frame) &&
-      cached.session === (page.frameSessions.get(frame) ?? null) &&
+      cached.loader === startLoader &&
+      cached.session === startSession &&
+      page.loader(frame) === startLoader &&
+      (page.frameSessions.get(frame) ?? null) === startSession &&
       cached.mutationEpoch === startMutationEpoch &&
       cached.secretVer === startSecretVer &&
       performance.now() - cached.at <= SNAPSHOT_CACHE_TTL_MS &&
@@ -662,6 +686,8 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
     page.frames.size <= 1 &&
     oopifFrames === 0 &&
     (prober === null || prober.closedRootsSeen === 0) &&
+    page.loader(frame) === startLoader &&
+    (page.frameSessions.get(frame) ?? null) === startSession &&
     page.mutationEpoch === startMutationEpoch &&
     secretVersion(state) === startSecretVer
   ) {
@@ -669,6 +695,8 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
     if (
       domEpoch !== null &&
       sameDomEpoch(beforeDomEpoch, domEpoch) &&
+      page.loader(frame) === startLoader &&
+      (page.frameSessions.get(frame) ?? null) === startSession &&
       page.mutationEpoch === startMutationEpoch &&
       secretVersion(state) === startSecretVer
     ) {
@@ -679,6 +707,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       }
       entries.delete(cacheKey);
       entries.set(cacheKey, {
+        state,
         nodes: cloneNodes(nodes),
         title: mainTitle,
         info: info === null ? null : { ...info },

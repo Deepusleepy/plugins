@@ -50,8 +50,8 @@ export type World = { frame: string; loader: string | null; context: number; han
 export type Frame = { id: string; url: string; loader: string | null; parent: string | null; name: string; origin: string };
 export type Lifecycle = { loader: string | null; names: Set<string> };
 export type Viewport = [number, number] | null;
-export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null };
-export type CallOptions = { frame?: string | null; byValue?: boolean; awaitPromise?: boolean; timeout?: number; read?: boolean };
+export type SendOptions = { timeout?: number; mutation?: boolean; inputEvent?: boolean; guard?: () => void; session?: string | null; markBusy?: boolean };
+export type CallOptions = { frame?: string | null; byValue?: boolean; awaitPromise?: boolean; timeout?: number; read?: boolean; objectGroup?: string };
 
 export interface PageInput {
   readonly holding: boolean;
@@ -145,6 +145,10 @@ export class Page {
   url = "";
   title = "";
   dragIntercepted: ((data: Json) => void) | null = null;
+  fetchGuarded = false;
+  pageScriptLoader: string | null = null;
+  pageScriptId: string | null = null;
+  pageScriptUnsupported = false;
   crashed = false;
   needsEnable = false;
   awake = false;
@@ -178,6 +182,8 @@ export class Page {
     this.attaching = null;
     this.browser = browser;
     this.worlds.clear();
+    this.pageScriptLoader = null;
+    this.pageScriptId = null;
     oopif.forgetAll(this);
     let result: CdpResult;
     try {
@@ -467,7 +473,7 @@ export class Page {
         throw new BrowseError(DETACHED, null, "tab_detached");
       }
       if (error instanceof CdpTimeout) {
-        this.unansweredAt = monotonic();
+        if (options.markBusy !== false) this.unansweredAt = monotonic();
         if (unknown) throw new OutcomeUnknown(`\`${method}\``, `Ardia didn't answer ${method} in ${formatG(timeout)}s after it was sent`);
         throw new PageBusy(method, timeout, BUSY_WHY(BUSY_PROBE));
       }
@@ -598,6 +604,7 @@ export class Page {
           arguments: args.map((arg) => (arg instanceof Element ? { objectId: arg.objectId } : { value: arg })),
           returnByValue: byValue,
           awaitPromise: options.awaitPromise ?? true,
+          ...(options.objectGroup ? { objectGroup: options.objectGroup } : {}),
         };
         result = await this.send("Runtime.callFunctionOn", params, {
           timeout: options.timeout ?? 30,
@@ -770,9 +777,16 @@ export class Page {
   }
 
   forgetWorlds(session: string | null, context: number | null = null): void {
+    if (session === this.session && (context === null || !this.ownWorld(session, context))) {
+      this.pageScriptLoader = null;
+      this.pageScriptId = null;
+    }
     for (const [frame, world] of [...this.worlds]) {
       if (this.sessionFor(frame) !== session) continue;
-      if (context === null || world[1] === context) this.worlds.delete(frame);
+      if (context === null || world[1] === context) {
+        this.worlds.delete(frame);
+        this.mutationEpoch += 1;
+      }
     }
   }
 
@@ -806,6 +820,8 @@ export class Page {
         if (!raw["parentId"]) {
           this.crashed = false;
           this.mainFrame = frameId;
+          this.pageScriptLoader = null;
+          this.pageScriptId = null;
           this.url = this.frames.get(frameId)?.url ?? "";
           this.navigations += 1;
           this.state.noteNavigated(this.targetId, this.url);

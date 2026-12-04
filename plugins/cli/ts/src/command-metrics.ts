@@ -5,6 +5,7 @@ import { SAFETY_FLAGS } from "./browse/metrics.ts";
 
 export const TS_ONLY_FLAGS: readonly string[] = [
   "batch_parallel",
+  "fill_form_repaired",
   "batch_ref_ambiguous",
   "batch_ref_healed",
   "batch_ref_missing",

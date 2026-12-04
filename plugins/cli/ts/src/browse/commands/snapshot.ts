@@ -230,7 +230,7 @@ async function shotOf(ctx: Ctx, page: Page, plan: Plan): Promise<Shot> {
     visible: plan.shaping,
     tidy: plan.shaping,
     lean: plan.lean,
-    cached: Boolean(options["cached"]),
+    cached: Boolean(options["cached"]) && plan.shaping,
   });
 }
 

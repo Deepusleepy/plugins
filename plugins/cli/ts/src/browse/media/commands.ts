@@ -285,9 +285,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
     let element: Element;
     [page, element] = await ctx.state.locate(selector);
     await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId });
-    const box = await rect(page, element);
-    const [ox, oy] = await frameOffset(page, element.frame);
-    const vp = await viewportOf(page);
+    const [box, [ox, oy], vp] = await Promise.all([rect(page, element), frameOffset(page, element.frame), viewportOf(page)]);
     clip = {
       x: pyFloat(num(box["x"]) + ox + num(vp["scrollX"])),
       y: pyFloat(num(box["y"]) + oy + num(vp["scrollY"])),
@@ -298,16 +296,8 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   let rows: Annotation[] | null = null;
   let viewport: Viewport = {};
-  let data: Uint8Array;
-  if (annotate && !full && clip === null) {
-    const [[foundRows, foundViewport], captured] = await Promise.all([annotations(ctx, page, full), capturePng(page, full, clip, fmt, quality)]);
-    rows = foundRows;
-    viewport = foundViewport;
-    data = captured;
-  } else {
-    if (annotate) [rows, viewport] = await annotations(ctx, page, full);
-    data = await capturePng(page, full, clip, fmt, quality);
-  }
+  if (annotate) [rows, viewport] = await annotations(ctx, page, full);
+  let data = await capturePng(page, full, clip, fmt, quality);
   if (rows !== null) {
     let offset: [number, number] | null = null;
     if (full) {
@@ -362,15 +352,14 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
     let element: Element;
     [page, element] = await ctx.state.locate(want.selector);
     await page.send("DOM.scrollIntoViewIfNeeded", { backendNodeId: element.backendId });
-    layout = await layoutOf(page);
-    const box = await rect(page, element);
-    const [ox, oy] = await frameOffset(page, element.frame);
+    const [nextLayout, box, [ox, oy]] = await Promise.all([layoutOf(page), rect(page, element), frameOffset(page, element.frame)]);
+    layout = nextLayout;
     area = { x: num(box["x"]) + ox, y: num(box["y"]) + oy, width: Math.max(1, num(box["width"])), height: Math.max(1, num(box["height"])) };
   } else if (want.full) {
     area = { x: -layout.scrollX, y: -layout.scrollY, width: layout.content.width, height: layout.content.height };
   } else area = want.region ?? { x: 0, y: 0, width: layout.viewport.width, height: layout.viewport.height };
   const scaleForClip = clipScale(want.scale, layout.dpr);
-  const clip: Clip = { x: pyFloat(area.x + layout.scrollX), y: pyFloat(area.y + layout.scrollY), width: area.width, height: area.height, scale: scaleForClip };
+  let clip: Clip = { x: pyFloat(area.x + layout.scrollX), y: pyFloat(area.y + layout.scrollY), width: area.width, height: area.height, scale: scaleForClip };
   let rows: Annotation[] | null = null;
   const captureShot = (fullClip: Clip | null = null) =>
     want.full
@@ -378,24 +367,16 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
         ? capturePng(page, false, fullClip, want.fmt, want.quality, 1, true)
         : capturePng(page, true, null, want.fmt, want.quality, scaleForClip)
       : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
-  let data: Uint8Array;
-  const plainViewport = !want.full && want.region === null && want.selector === null;
-  if ((want.marks || want.annotate) && plainViewport) {
-    const [[foundRows], captured] = await Promise.all([annotations(ctx, page, want.full, want.full ? null : area, layout), captureShot()]);
-    rows = foundRows;
-    data = captured;
-  } else {
-    let fullClip: Clip | null = null;
-    if (want.marks || want.annotate) {
-      let fullArea: Region | null = null;
-      [rows, , fullArea] = await annotations(ctx, page, want.full, want.full ? null : area, want.full ? null : layout);
-      if (want.full && fullArea !== null) {
-        area = fullArea;
-        fullClip = { x: 0, y: 0, width: fullArea.width, height: fullArea.height, scale: scaleForClip };
-      }
+  let fullClip: Clip | null = null;
+  if (want.marks || want.annotate) {
+    let fullArea: Region | null = null;
+    [rows, , fullArea] = await annotations(ctx, page, want.full, want.full ? null : area, want.full ? null : layout);
+    if (want.full && fullArea !== null) {
+      area = fullArea;
+      fullClip = { x: 0, y: 0, width: fullArea.width, height: fullArea.height, scale: scaleForClip };
     }
-    data = await captureShot(fullClip);
   }
+  let data = await captureShot(fullClip);
   const frame: CoordinateFrame = frameOf(layout.viewport, area, imageSize(data), layout.dpr);
   let marked: Mark[] | null = null;
   if (rows !== null) {
@@ -485,8 +466,7 @@ export async function diffScreenshot(ctx: Ctx, argv: string[]): Promise<Result> 
   if (options["selector"]) {
     let element: Element;
     [page, element] = await ctx.state.locate(options["selector"] as string);
-    const box = await rect(page, element);
-    const vp = await viewportOf(page);
+    const [box, vp] = await Promise.all([rect(page, element), viewportOf(page)]);
     clip = { x: num(box["x"]) + num(vp["scrollX"]), y: num(box["y"]) + num(vp["scrollY"]), width: num(box["width"]), height: num(box["height"]), scale: 1 };
   }
   const current = await capturePng(page, Boolean(options["full"]), clip);
