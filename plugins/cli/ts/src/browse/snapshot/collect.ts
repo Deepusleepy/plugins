@@ -1,18 +1,18 @@
 import { checkCancelled } from "../cdp/cancel.ts";
 import { BrowseError, ConnectionLost } from "../daemon-errors.ts";
 import { SNAPSHOT_BOXLESS, SNAPSHOT_FIELD_VALUE } from "../js/index.ts";
-import { count, flag } from "../metrics.ts";
+import { add, count, flag } from "../metrics.ts";
 import type { Element, Page } from "../state/page.ts";
 import { quiet } from "../state/page.ts";
 import * as pierce from "../state/pierce.ts";
 import { record } from "../state/records.ts";
 import { parseRef, type Ref, Refs, type Snapshots } from "../state/refs.ts";
-import { isSecret, masked } from "../state/secrets.ts";
+import { isSecret, masked, secretVersion } from "../state/secrets.ts";
 import type { State } from "../state/state.ts";
 import { SNAPSHOT_FROM, snapshotBackends, snapshotRefused } from "./domsnapshot.ts";
 import { Prober, pruneHidden } from "./probe.ts";
 import { axReader, maskSensitive } from "./mask.ts";
-import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, type Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
+import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
 
 export const CLICKABLES = `() => {
   if (!globalThis.ardiaBrowseBackends) Object.defineProperty(globalThis, "ardiaBrowseBackends", { value: new WeakMap() });
@@ -110,20 +110,211 @@ export async function boxless(page: Page, frame: string): Promise<Set<number>> {
 }
 
 export async function linkUrls(page: Page, nodes: readonly Node[], frame: string): Promise<void> {
-  const links = [...walk(nodes)].filter((node) => node.role === "link" && node.backend !== null);
+  const links = [...walk(nodes)].filter((node) => node.role === "link" && node.backend !== null && node.frame === frame);
   await settledAll(
     links.map(async (node) => {
       const element = await page.resolveBackend(node.backend as number, frame, "link");
-      if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame })) as string | null;
+      if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
     }),
   );
 }
 
-export type CollectOptions = { modal?: boolean; visible?: boolean };
+export type CollectOptions = { modal?: boolean; visible?: boolean; cached?: boolean };
 export type Collected = { modal: Node | null; hiddenDropped: number; closedRoots: number; oopifFrames: number };
 export const collectedInfo = new WeakMap<Node[], Collected>();
 const pruned = new WeakMap<Page, { dropped: number }>();
 const readIdentities = new WeakMap<Page, Identity>();
+
+const SNAPSHOT_CACHE_TTL_MS = 5000;
+const SNAPSHOT_CACHE_MAX = 4;
+
+type DomEpoch = {
+  epoch: number;
+  url: string;
+  title: string;
+  sx: number;
+  sy: number;
+  vw: number;
+  vh: number;
+  activeTag: string;
+  activeId: string;
+  formHash: number;
+  styleHash: number;
+};
+
+type CachedSnapshot = {
+  nodes: Node[];
+  title: string | undefined;
+  info: Collected | null;
+  identity: Identity;
+  loader: string | null;
+  session: string | null;
+  mutationEpoch: number;
+  secretVer: number;
+  domEpoch: DomEpoch;
+  at: number;
+};
+
+const snapshotCache = new WeakMap<Page, Map<string, CachedSnapshot>>();
+
+const DOM_EPOCH_PROBE = `() => {
+  const key = "__ardiaDomEpoch";
+  let state = globalThis[key];
+  if (!state) {
+    const next = { epoch: 1 };
+    const bump = () => { next.epoch += 1; };
+    try {
+      const obs = new MutationObserver(bump);
+      obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+      for (const ev of ["input", "change", "focus", "blur", "toggle", "scroll", "resize", "hashchange", "popstate"]) {
+        window.addEventListener(ev, bump, { capture: true, passive: true });
+      }
+      next.obs = obs;
+    } catch {
+      return null;
+    }
+    Object.defineProperty(globalThis, key, { value: next });
+    state = next;
+  }
+  const all = document.querySelectorAll("*");
+  if (all.length > 4000) return null;
+  for (let i = 0; i < all.length; i += 1) {
+    if (all[i].shadowRoot) return null;
+  }
+  const fields = document.querySelectorAll("input,textarea,select");
+  let formHash = 2166136261;
+  if (fields.length > 256) {
+    formHash = -1;
+  } else {
+    for (let i = 0; i < fields.length; i += 1) {
+      const el = fields[i];
+      const s = (el.type || "") + "|" + (el.value ?? "") + "|" + (el.checked ? "1" : "0") + "|" + (el.selectedIndex ?? -1) + "|" + (el.disabled ? "1" : "0");
+      for (let j = 0; j < s.length; j += 1) {
+        formHash ^= s.charCodeAt(j);
+        formHash = Math.imul(formHash, 16777619) >>> 0;
+      }
+    }
+  }
+  let styleHash = 2166136261;
+  let ruleCount = 0;
+  const hashSheet = (sheet, mustRead) => {
+    const head = (sheet.disabled ? "1" : "0") + "|" + (sheet.href || "");
+    for (let j = 0; j < head.length; j += 1) {
+      styleHash ^= head.charCodeAt(j);
+      styleHash = Math.imul(styleHash, 16777619) >>> 0;
+    }
+    try {
+      const rules = sheet.cssRules;
+      if (rules) {
+        ruleCount += rules.length;
+        if (ruleCount > 512) return false;
+        for (let r = 0; r < rules.length; r += 1) {
+          const text = rules[r].cssText || "";
+          for (let j = 0; j < text.length; j += 1) {
+            styleHash ^= text.charCodeAt(j);
+            styleHash = Math.imul(styleHash, 16777619) >>> 0;
+          }
+        }
+      }
+    } catch {
+      if (mustRead) return false;
+    }
+    return true;
+  };
+  const sheets = document.styleSheets;
+  for (let i = 0; i < sheets.length; i += 1) {
+    if (!hashSheet(sheets[i], false)) return null;
+  }
+  const adopted = document.adoptedStyleSheets;
+  if (adopted && adopted.length) {
+    styleHash ^= adopted.length;
+    styleHash = Math.imul(styleHash, 16777619) >>> 0;
+    for (let i = 0; i < adopted.length; i += 1) {
+      if (!hashSheet(adopted[i], true)) return null;
+    }
+  }
+  const active = document.activeElement;
+  return {
+    epoch: state.epoch,
+    url: String(location.href || ""),
+    title: String(document.title || ""),
+    sx: Math.round(window.scrollX || 0),
+    sy: Math.round(window.scrollY || 0),
+    vw: Math.round(window.innerWidth || 0),
+    vh: Math.round(window.innerHeight || 0),
+    activeTag: active ? String(active.tagName || "") : "",
+    activeId: active ? String(active.id || "") : "",
+    formHash,
+    styleHash,
+  };
+}`;
+
+function cloneNode(node: Node): Node {
+  return new Node(
+    node.role,
+    node.name,
+    node.value,
+    new Map(node.props),
+    node.backend,
+    node.children.map(cloneNode),
+    node.ref,
+    node.hints === null ? null : [...node.hints],
+    node.url,
+    node.frame,
+    node.boxless,
+  );
+}
+
+function cloneNodes(nodes: readonly Node[]): Node[] {
+  return nodes.map(cloneNode);
+}
+
+function parseDomEpoch(raw: unknown): DomEpoch | null {
+  if (raw === null || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj["epoch"] !== "number" ||
+    typeof obj["url"] !== "string" ||
+    typeof obj["title"] !== "string" ||
+    typeof obj["sx"] !== "number" ||
+    typeof obj["sy"] !== "number" ||
+    typeof obj["vw"] !== "number" ||
+    typeof obj["vh"] !== "number" ||
+    typeof obj["activeTag"] !== "string" ||
+    typeof obj["activeId"] !== "string" ||
+    typeof obj["formHash"] !== "number" ||
+    typeof obj["styleHash"] !== "number"
+  ) {
+    return null;
+  }
+  return obj as DomEpoch;
+}
+
+function sameDomEpoch(a: DomEpoch, b: DomEpoch): boolean {
+  return (
+    a.epoch === b.epoch &&
+    a.url === b.url &&
+    a.title === b.title &&
+    a.sx === b.sx &&
+    a.sy === b.sy &&
+    a.vw === b.vw &&
+    a.vh === b.vh &&
+    a.activeTag === b.activeTag &&
+    a.activeId === b.activeId &&
+    a.formHash === b.formHash &&
+    a.formHash >= 0 &&
+    a.styleHash === b.styleHash
+  );
+}
+
+async function probeDomEpoch(page: Page, frame: string): Promise<DomEpoch | null> {
+  try {
+    return parseDomEpoch(await page.call(DOM_EPOCH_PROBE, [], { frame, read: true }));
+  } catch (error) {
+    if (quiet(error)) return null;
+    throw error;
+  }
+}
 
 export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
   const session = page.sessionFor(frame);
@@ -315,7 +506,7 @@ export async function collect(state: State, page: Page, selector: string | null 
   const shaping = Boolean(options.visible || options.modal);
   if (shaping) pruned.set(page, tally);
   try {
-    const nodes = await collectInto(state, page, selector, cursor, loaders, shaping ? options : {});
+    const nodes = await collectInto(state, page, selector, cursor, loaders, identity, shaping ? options : options.cached ? { cached: true } : {});
     collectedIdentity.set(nodes, identity);
     return nodes;
   } finally {
@@ -325,9 +516,44 @@ export async function collect(state: State, page: Page, selector: string | null 
   }
 }
 
-async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, loaders: Map<string, string | null>, options: CollectOptions): Promise<Node[]> {
+async function collectInto(state: State, page: Page, selector: string | null, cursor: boolean, loaders: Map<string, string | null>, identity: Identity, options: CollectOptions): Promise<Node[]> {
   await page.refreshFrames();
   let frame = (state.frameFor(page) || page.mainFrame) as string;
+  const cacheKey = options.cached ? JSON.stringify([frame, selector, cursor, Boolean(options.modal), Boolean(options.visible)]) : null;
+  const startMutationEpoch = page.mutationEpoch;
+  const startSecretVer = secretVersion(state);
+  let beforeDomEpoch: DomEpoch | null = null;
+  if (cacheKey !== null && page.frames.size <= 1) {
+    beforeDomEpoch = await probeDomEpoch(page, frame);
+    const cached = snapshotCache.get(page)?.get(cacheKey);
+    if (
+      cached !== undefined &&
+      beforeDomEpoch !== null &&
+      cached.loader === page.loader(frame) &&
+      cached.session === (page.frameSessions.get(frame) ?? null) &&
+      cached.mutationEpoch === startMutationEpoch &&
+      cached.secretVer === startSecretVer &&
+      performance.now() - cached.at <= SNAPSHOT_CACHE_TTL_MS &&
+      sameDomEpoch(beforeDomEpoch, cached.domEpoch) &&
+      page.mutationEpoch === startMutationEpoch &&
+      secretVersion(state) === startSecretVer
+    ) {
+      const cloned = cloneNodes(cached.nodes);
+      for (const [f, id] of cached.identity) {
+        identity.set(f, id);
+        loaders.set(f, id.loader);
+      }
+      if (cached.title !== undefined) collectedTitles.set(cloned, cached.title);
+      if (cached.info !== null) {
+        collectedInfo.set(cloned, {
+          ...cached.info,
+          modal: cached.info.modal !== null ? (cloned[0] ?? null) : null,
+        });
+      }
+      add("snapshot_cache_hit", 1);
+      return cloned;
+    }
+  }
   let scopes: number[] | null = null;
   if (selector) {
     const [found, elements] = await scopeElements(state, page, selector);
@@ -339,11 +565,23 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const hidden = options.visible && top !== null ? (top.extras.get(frame)?.hidden ?? null) : null;
   let modalScoped = false;
   let nodes: Node[];
+  const clickable = new Map<string, Map<number, string[]>>();
+  const unclickable = new Map<string, Set<number>>();
+  let preloadedFrame: string | null = null;
+  let preloadedProbes: Promise<PromiseSettledResult<unknown>[]> | null = null;
   if (top !== null && top.modal !== null && !scopes) {
     nodes = await frameNodes(page, frame, [top.modal], hidden);
     modalScoped = nodes.length > 0;
     if (!modalScoped) nodes = await frameNodes(page, frame, null, hidden);
-  } else nodes = scopes ? await frameNodes(page, frame, scopes, hidden) : await frameNodes(page, frame, null, hidden);
+  } else if (scopes) {
+    nodes = await frameNodes(page, frame, scopes, hidden);
+  } else {
+    preloadedFrame = frame;
+    const preTasks: Promise<unknown>[] = [boxless(page, frame).then((set) => unclickable.set(frame, set))];
+    if (cursor) preTasks.push(clickableMap(page, frame).then((map) => clickable.set(frame, map)));
+    preloadedProbes = Promise.allSettled(preTasks);
+    nodes = await frameNodes(page, frame, null, hidden);
+  }
   if (scopes && nodes.length === 0) {
     const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
     throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
@@ -351,12 +589,14 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null)).oopifs;
   if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
   const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
-  const clickable = new Map<string, Map<number, string[]>>();
-  const unclickable = new Map<string, Set<number>>();
-  const clickResults = cursor ? framesUsed.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
-  const boxlessResults = framesUsed.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
-  const probes = await Promise.allSettled([...clickResults, ...boxlessResults]);
-  for (const outcome of probes) if (outcome.status === "rejected") throw outcome.reason;
+  const remainingFrames = preloadedFrame === null ? framesUsed : framesUsed.filter((used) => used !== preloadedFrame);
+  const clickResults = cursor ? remainingFrames.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
+  const boxlessResults = remainingFrames.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
+  const [preOutcomes, restOutcomes] = await Promise.all([
+    preloadedProbes ?? Promise.resolve([]),
+    Promise.allSettled([...clickResults, ...boxlessResults]),
+  ]);
+  for (const outcome of [...preOutcomes, ...restOutcomes]) if (outcome.status === "rejected") throw outcome.reason;
   if (cursor && prober !== null) {
     for (const probed of prober.probed.values()) {
       for (const [used, extras] of (await probed).extras) {
@@ -382,7 +622,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       try {
         const element = await page.resolveBackend(node.backend as number, node.frame as string, "clickable");
         if (element !== null) {
-          const text = await page.call(INNER_TEXT, [element], { frame: node.frame });
+          const text = await page.call(INNER_TEXT, [element], { frame: node.frame, read: true });
           node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
         }
       } catch (error) {
@@ -408,10 +648,54 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   }
   maskSecretValues(state, page, nodes);
   if (mainTitle !== undefined) collectedTitles.set(nodes, mainTitle);
+  let info: Collected | null = null;
   if (prober !== null) {
     const dropped = pruned.get(page)?.dropped ?? 0;
     if (dropped > 0) flag("snapshot_hidden_text_dropped", true);
-    collectedInfo.set(nodes, { modal: modalScoped ? (nodes[0] ?? null) : null, hiddenDropped: dropped, closedRoots: prober.closedRootsSeen, oopifFrames });
+    info = { modal: modalScoped ? (nodes[0] ?? null) : null, hiddenDropped: dropped, closedRoots: prober.closedRootsSeen, oopifFrames };
+    collectedInfo.set(nodes, info);
+  }
+  if (
+    cacheKey !== null &&
+    beforeDomEpoch !== null &&
+    beforeDomEpoch.formHash >= 0 &&
+    page.frames.size <= 1 &&
+    oopifFrames === 0 &&
+    (prober === null || prober.closedRootsSeen === 0) &&
+    page.mutationEpoch === startMutationEpoch &&
+    secretVersion(state) === startSecretVer
+  ) {
+    const domEpoch = await probeDomEpoch(page, frame);
+    if (
+      domEpoch !== null &&
+      sameDomEpoch(beforeDomEpoch, domEpoch) &&
+      page.mutationEpoch === startMutationEpoch &&
+      secretVersion(state) === startSecretVer
+    ) {
+      let entries = snapshotCache.get(page);
+      if (entries === undefined) {
+        entries = new Map();
+        snapshotCache.set(page, entries);
+      }
+      entries.delete(cacheKey);
+      entries.set(cacheKey, {
+        nodes: cloneNodes(nodes),
+        title: mainTitle,
+        info: info === null ? null : { ...info },
+        identity: new Map(identity),
+        loader: page.loader(frame),
+        session: page.frameSessions.get(frame) ?? null,
+        mutationEpoch: startMutationEpoch,
+        secretVer: startSecretVer,
+        domEpoch,
+        at: performance.now(),
+      });
+      while (entries.size > SNAPSHOT_CACHE_MAX) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+    }
   }
   return nodes;
 }

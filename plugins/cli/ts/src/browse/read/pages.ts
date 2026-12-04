@@ -13,7 +13,7 @@ import type { Ctx } from "../commands/ctx.ts";
 import { normalizeUrl } from "../commands/parse.ts";
 import { READPAGES_EXTRACT, READPAGES_LINKS } from "../js/index.ts";
 import { add, count, flag } from "../metrics.ts";
-import { Page, quiet } from "../state/page.ts";
+import { CRASHED, Page, quiet } from "../state/page.ts";
 import { record } from "../state/records.ts";
 import { REATTACH_TRIES } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
@@ -402,8 +402,8 @@ export async function openReader(ctx: Ctx, opened: string[]): Promise<Page> {
   state.pages.set(targetId, page);
   for (let attempt = 1; ; attempt += 1) {
     try {
-      await page.attach(state.browser as NonNullable<typeof state.browser>);
-      await Promise.all([page.keepAwake(), page.enableNetwork()]);
+      await page.attach(state.browser as NonNullable<typeof state.browser>, { network: true, awake: true });
+      if (page.crashed) throw new BrowseError(CRASHED, null, "tab_crashed");
       return page;
     } catch (error) {
       if (!(error instanceof BrowseError) || error instanceof ConnectionLost || error.code !== "tab_detached" || attempt >= REATTACH_TRIES) throw error;

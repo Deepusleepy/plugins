@@ -16,7 +16,7 @@ export const COUNTS = new Set([
   "script_calls", "script_concurrent_peak", "script_receipts_skipped", "script_repl_autoclosed", "script_repl_runs",
   "snapshot_oopif_count", "snapshot_lines_dropped", "snapshot_new_lines", "snapshot_find_matches",
   "fill_otp_boxes", "hover_revealed_items", "script_display_images", "snapshot_child_frame_count",
-  "batch_refs_healed", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "snapshot_lean_lines",
+  "batch_refs_healed", "form_fields", "query_rows", "read_urls_count", "read_urls_failed", "snapshot_lean_lines", "snapshot_cache_hit",
 ]);
 export const READ_FLAGS = new Set([
   "read_data", "read_data_shaped", "read_scrolled", "read_matched", "read_virtualized_grid", "read_pdf", "read_waited_for_content", "read_beside_busy",
@@ -58,7 +58,7 @@ export const FLAGS = new Set([
   "script_repl", "script_repl_auto_tab", "script_repl_autoclose", "script_repl_lost", "script_repl_reset", "script_repl_logs_spilled", "script_repl_value_spilled", "script_tab_detached",
   "snapshot_budget_trimmed", "snapshot_modal_scoped", "snapshot_hidden_text_dropped", "snapshot_closed_shadow", "snapshot_dom_depth_retry", "snapshot_find", "snapshot_paired", "snapshot_paired_unstable",
   "did_you_mean", "perf_crux", "logpoint_source_mapped",
-  "batch_ref_healed", "batch_ref_ambiguous", "batch_ref_missing", "here", "here_read", "form", "query", "query_fields", "read_urls", "find_is", "field_label_fallback", "script_steps_shown", "snapshot_lean_trimmed", "help_in_daemon", "read_urls_deadline", "batch_ref_not_followed",
+  "batch_parallel", "batch_ref_healed", "batch_ref_ambiguous", "batch_ref_missing", "here", "here_read", "form", "query", "query_fields", "read_urls", "find_is", "field_label_fallback", "script_steps_shown", "snapshot_lean_trimmed", "help_in_daemon", "read_urls_deadline", "batch_ref_not_followed",
   "drag_interception_unavailable", "drag_synthetic", "edit_cell", "fill_otp", "hover_revealed", "mcp_session_registered",
   "script_display_capped", "script_display_refused", "fill_otp_profile", "snapshot_child_frames",
 ]);
@@ -88,6 +88,8 @@ export type DisplayImage = {
   dev?: string;
   ino?: string;
   size?: number;
+  data?: string;
+  mimeType?: string;
 };
 
 export class Metrics {

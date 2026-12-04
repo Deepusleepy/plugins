@@ -5,6 +5,7 @@ import { previous } from "../changes/views.ts";
 import { BrowseError, Usage } from "../daemon-errors.ts";
 import { OUTPUT_CAP, Result } from "../daemon/render.ts";
 import { makeParents, mediaPairing, writeBytes } from "../media/commands.ts";
+import { rememberShotBytes } from "../capture/store.ts";
 import { defaultPath } from "../media/paths.ts";
 import { type Boxed, type Paired, type PairedForm, pairedCapture, pairedChoice, pairedData, pairedLine } from "../media/paired.ts";
 import { count, flag } from "../metrics.ts";
@@ -43,6 +44,7 @@ const FLAGS = {
   "--no-modal-scope": "bool",
   "--with-screenshot": "value",
   "--tools": "bool",
+  "--cached": "bool",
 } as const;
 const ALIASES = { "-i": "--interactive", "-c": "--compact", "-d": "--depth", "-s": "--selector", "-u": "--urls", "-C": "--cursor" };
 
@@ -228,6 +230,7 @@ async function shotOf(ctx: Ctx, page: Page, plan: Plan): Promise<Shot> {
     visible: plan.shaping,
     tidy: plan.shaping,
     lean: plan.lean,
+    cached: Boolean(options["cached"]),
   });
 }
 
@@ -344,6 +347,7 @@ async function pairedBuilt(ctx: Ctx, page: Page, plan: Plan, shownPath: string, 
     if (attempt.pairedForm !== null && plan.limit > 0 && pyLen(pairedLine(shownPath, paired, attempt.pairedForm)) + 1 > choice.room) attempt.pairedForm = null;
     makeParents(file);
     writeBytes(file, paired.png);
+    rememberShotBytes(ctx.state, file, paired.png, "png");
     return { paired, attempt, result: await finish(ctx, page, plan, attempt) };
   });
 }

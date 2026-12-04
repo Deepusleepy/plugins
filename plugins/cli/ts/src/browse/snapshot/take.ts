@@ -16,7 +16,7 @@ import { type Node, walk } from "./tree.ts";
 export const MAX_CLUES = 24;
 
 export type TakeOptions = { interactive?: boolean; compact?: boolean; depth?: number | null; selector?: string | null; urls?: boolean; cursor?: boolean };
-export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean };
+export type ShootOptions = TakeOptions & { modal?: boolean; visible?: boolean; tidy?: boolean; lean?: boolean; cached?: boolean };
 export type Line = { text: string; level: number; ref: string | null; node: Node | null; tier: Tier };
 export type Shot = {
   nodes: Node[];
@@ -43,8 +43,17 @@ export async function take(state: State, page: Page, options: TakeOptions = {}):
 }
 
 async function linkAll(page: Page, nodes: readonly Node[]): Promise<void> {
-  const frames = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
-  for (const used of frames) await linkUrls(page, [...walk(nodes)].filter((node) => node.frame === used), used);
+  const byFrame = new Map<string, Node[]>();
+  for (const node of walk(nodes)) {
+    const used = node.frame as string;
+    let list = byFrame.get(used);
+    if (list === undefined) {
+      list = [];
+      byFrame.set(used, list);
+    }
+    list.push(node);
+  }
+  await settledAll([...byFrame].map(([used, list]) => linkUrls(page, list, used)));
 }
 
 async function clueOf(page: Page, node: Node): Promise<Clue> {
@@ -78,8 +87,8 @@ export async function disambiguators(page: Page, shown: readonly Node[], interac
 }
 
 export async function shoot(state: State, page: Page, options: ShootOptions = {}): Promise<Shot> {
-  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false } = options;
-  const nodes = await collect(state, page, selector, cursor, { modal: modal && !selector, visible });
+  const { interactive = false, compact = false, depth = null, selector = null, urls = false, cursor = true, modal = false, visible = false, tidy = false, lean = false, cached = false } = options;
+  const nodes = await collect(state, page, selector, cursor, { modal: modal && !selector, visible, cached });
   if (urls) await linkAll(page, nodes);
   const info = collectedInfo.get(nodes) ?? null;
   const trimmed: Trimmed = { lines: 0 };

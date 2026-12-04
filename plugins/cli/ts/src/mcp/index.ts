@@ -148,7 +148,21 @@ export function displayRefs(value: unknown): DisplayRef[] {
     };
     const digits = (given: unknown) => (typeof given === "string" && /^\d{1,40}$/u.test(given) ? given : null);
     const bytes = typeof record["size"] === "number" && Number.isSafeInteger(record["size"]) && record["size"] >= 0 ? record["size"] : null;
-    out.push({ path: record["path"], scale: positive(record["scale"]), dpr: positive(record["dpr"]), viewport: size(record["viewport"]), image: size(record["image"]), region: region(record["region"]), dev: digits(record["dev"]), ino: digits(record["ino"]), size: bytes });
+    const maxInlineBase64 = Math.ceil(1_500_000 / 3) * 4 + 4;
+    const inlineMime = record["mimeType"] === "image/png" || record["mimeType"] === "image/jpeg" || record["mimeType"] === "image/webp" ? record["mimeType"] : undefined;
+    const inlineData = typeof record["data"] === "string" && record["data"].length > 0 && record["data"].length <= maxInlineBase64 ? record["data"] : undefined;
+    out.push({
+      path: record["path"],
+      scale: positive(record["scale"]),
+      dpr: positive(record["dpr"]),
+      viewport: size(record["viewport"]),
+      image: size(record["image"]),
+      region: region(record["region"]),
+      dev: digits(record["dev"]),
+      ino: digits(record["ino"]),
+      size: bytes,
+      ...(inlineData !== undefined && inlineMime !== undefined ? { data: inlineData, mimeType: inlineMime } : {}),
+    });
   }
   return out;
 }

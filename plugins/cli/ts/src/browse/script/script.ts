@@ -14,6 +14,7 @@ import { BrowseError, ConnectionLost, OutcomeUnknown, Usage } from "../daemon-er
 import { MUTATING } from "../daemon/names.ts";
 import { safeCode } from "../codes.ts";
 import { Result } from "../daemon/render.ts";
+import { shotBytesOf } from "../capture/store.ts";
 import { active, add, count, type DisplayImage, flag } from "../metrics.ts";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -1012,8 +1013,21 @@ export function displayAnswer(state: State, displayed: DisplayImage[], given: un
   return { ok: true, text: "", data: { shown: true, index: displayed.length, path: shot.path } };
 }
 
+export function inlineShot(state: State, shot: DisplayImage): DisplayImage | null {
+  const buffered = shotBytesOf(state, shot.path);
+  if (buffered === null || buffered.bytes.byteLength === 0 || buffered.bytes.byteLength > DISPLAY_BYTES) return null;
+  const data = Buffer.from(buffered.bytes.buffer, buffered.bytes.byteOffset, buffered.bytes.byteLength).toString("base64");
+  return { ...shot, size: buffered.bytes.byteLength, data, mimeType: buffered.mimeType };
+}
+
 function serveDisplay(run: ScriptRun, request: Request): Answer {
-  return displayAnswer(run.ctx.state, run.displayed, request["path"], (file) => run.ctx.path(file), (shot) => snapshotShot(shot, nodePath.dirname(defaultPath(run.ctx, "png"))));
+  return displayAnswer(
+    run.ctx.state,
+    run.displayed,
+    request["path"],
+    (file) => run.ctx.path(file),
+    (shot) => inlineShot(run.ctx.state, shot) ?? snapshotShot(shot, nodePath.dirname(defaultPath(run.ctx, "png"))),
+  );
 }
 
 async function serveFillForm(run: ScriptRun, request: Request): Promise<Answer> {

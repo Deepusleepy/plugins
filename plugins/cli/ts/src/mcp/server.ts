@@ -335,6 +335,24 @@ function privateFolder(folder: string): boolean {
 }
 
 export async function readDisplayImage(shot: DisplayRef, roots: readonly string[] = screenshotRoots()): Promise<{ data: string; mimeType: string; width: number | null; height: number | null } | null> {
+  if (typeof shot.data === "string" && typeof shot.mimeType === "string") {
+    const allowedMimes = Object.values(DISPLAY_EXTENSION);
+    const maxInlineBase64 = Math.ceil(MAX_INLINE_IMAGE_BYTES / 3) * 4 + 4;
+    if (
+      allowedMimes.includes(shot.mimeType) &&
+      shot.data.length > 0 &&
+      shot.data.length <= maxInlineBase64 &&
+      shot.data.length % 4 === 0 &&
+      /^[A-Za-z0-9+/]+={0,2}$/u.test(shot.data)
+    ) {
+      const decoded = Buffer.from(shot.data, "base64");
+      if (decoded.length > 0 && decoded.length <= MAX_INLINE_IMAGE_BYTES && validImageMagic(decoded, shot.mimeType)) {
+        const size = imageSize(decoded);
+        return { data: decoded.toString("base64"), mimeType: shot.mimeType, width: size?.width ?? shot.image?.width ?? null, height: size?.height ?? shot.image?.height ?? null };
+      }
+    }
+    return null;
+  }
   const given = shot.path;
   if (typeof given !== "string" || given === "" || given.length > 4096 || given.includes("\0") || !path.isAbsolute(given)) return null;
   if (shot.dev === null || shot.ino === null || shot.size === null || shot.size > MAX_INLINE_IMAGE_BYTES) return null;

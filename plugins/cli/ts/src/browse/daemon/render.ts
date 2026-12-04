@@ -38,6 +38,18 @@ const TEMP_ATTEMPTS = 100;
 export type Options = Record<string, unknown>;
 export type Answer = [number, string, string, Uint8Array?];
 
+export type ReadDelta = {
+  readKey: string;
+  origin: string;
+  content: string;
+  scope: string;
+  readTime: string;
+  emptyNote: string;
+  canDelta: boolean;
+  canRemember: boolean;
+  cap: number;
+};
+
 export class Result {
   failed = false;
   body: Uint8Array | null = null;
@@ -46,6 +58,7 @@ export class Result {
   outputCap: number | null = null;
   whole = false;
   lost: BrowseError | null = null;
+  readDelta: ReadDelta | null = null;
 
   constructor(
     readonly data: unknown = {},

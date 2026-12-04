@@ -15,7 +15,7 @@ import { flag } from "../metrics.ts";
 import { pyError, pyFloat, pyIntArg } from "../pyerror.ts";
 import { type Element, type Page, quiet } from "../state/page.ts";
 import { type Json, record } from "../state/records.ts";
-import { captureOf } from "../capture/store.ts";
+import { captureOf, rememberShotBytes } from "../capture/store.ts";
 import { take } from "../snapshot/take.ts";
 import { frameOffset } from "../state/offsets.ts";
 import { type AnnotationRow, drawAnnotations, thresholdOf } from "./draw.ts";
@@ -102,21 +102,39 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, work: (item:
   return results;
 }
 
-async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region | null = null): Promise<[Annotation[], Viewport]> {
+async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region | null = null, knownLayout: Layout | null = null): Promise<[Annotation[], Viewport, Region | null]> {
   await take(ctx.state, page, { interactive: true });
   const rows: Annotation[] = [];
-  const metrics = await page.send("Page.getLayoutMetrics");
-  const viewport = record(metrics["cssVisualViewport"]);
-  const width = num(viewport["clientWidth"]);
-  const height = num(viewport["clientHeight"]);
-  let region: [number, number, number, number] = [0, 0, width, height];
-  if (full) {
-    const content = record(metrics["cssContentSize"] || metrics["contentSize"]);
-    const scrollX = num(viewport["pageX"]);
-    const scrollY = num(viewport["pageY"]);
-    region = [-scrollX, -scrollY, (num(content["width"]) || width) - scrollX, (num(content["height"]) || height) - scrollY];
+  let viewport: Viewport;
+  let region: [number, number, number, number];
+  let fullArea: Region | null = null;
+  if (knownLayout !== null) {
+    viewport = { clientWidth: knownLayout.viewport.width, clientHeight: knownLayout.viewport.height, pageX: knownLayout.scrollX, pageY: knownLayout.scrollY };
+    if (within !== null) {
+      region = [within.x, within.y, within.x + within.width, within.y + within.height];
+    } else if (full) {
+      region = [-knownLayout.scrollX, -knownLayout.scrollY, knownLayout.content.width - knownLayout.scrollX, knownLayout.content.height - knownLayout.scrollY];
+      fullArea = { x: -knownLayout.scrollX, y: -knownLayout.scrollY, width: knownLayout.content.width, height: knownLayout.content.height };
+    } else {
+      region = [0, 0, knownLayout.viewport.width, knownLayout.viewport.height];
+    }
+  } else {
+    const metrics = await page.send("Page.getLayoutMetrics");
+    viewport = record(metrics["cssVisualViewport"]);
+    const width = num(viewport["clientWidth"]);
+    const height = num(viewport["clientHeight"]);
+    region = [0, 0, width, height];
+    if (full) {
+      const content = record(metrics["cssContentSize"] || metrics["contentSize"]);
+      const scrollX = num(viewport["pageX"]);
+      const scrollY = num(viewport["pageY"]);
+      const fullW = num(content["width"]) || width;
+      const fullH = num(content["height"]) || height;
+      region = [-scrollX, -scrollY, fullW - scrollX, fullH - scrollY];
+      fullArea = { x: -scrollX, y: -scrollY, width: fullW, height: fullH };
+    }
+    if (within !== null) region = [within.x, within.y, within.x + within.width, within.y + within.height];
   }
-  if (within !== null) region = [within.x, within.y, within.x + within.width, within.y + within.height];
   const refs = ctx.state.snapshotRefs();
   const quadLists = await mapLimited(refs, 16, async (ref) => {
     try {
@@ -144,7 +162,7 @@ async function annotations(ctx: Ctx, page: Page, full: boolean, within: Region |
     if (ref.name) entry.name = ref.name;
     if (inImage(box, region)) rows.push(entry);
   }
-  return [rows, viewport];
+  return [rows, viewport, fullArea];
 }
 
 async function viewportOf(page: Page): Promise<Json> {
@@ -309,6 +327,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   const file = target ? ctx.path(target) : defaultPath(ctx, fmt === "jpeg" ? "jpg" : "png");
   makeParents(file);
   writeBytes(file, data);
+  rememberShotBytes(ctx.state, file, data, fmt);
   const shown = target || file;
   let text = `✓ Screenshot saved to ${shown}`;
   const result: Record<string, unknown> = { path: shown };
@@ -353,17 +372,29 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
   const scaleForClip = clipScale(want.scale, layout.dpr);
   const clip: Clip = { x: pyFloat(area.x + layout.scrollX), y: pyFloat(area.y + layout.scrollY), width: area.width, height: area.height, scale: scaleForClip };
   let rows: Annotation[] | null = null;
-  const captureShot = () =>
-    want.full ? capturePng(page, true, null, want.fmt, want.quality, scaleForClip) : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
+  const captureShot = (fullClip: Clip | null = null) =>
+    want.full
+      ? fullClip !== null
+        ? capturePng(page, false, fullClip, want.fmt, want.quality, 1, true)
+        : capturePng(page, true, null, want.fmt, want.quality, scaleForClip)
+      : capturePng(page, false, clip, want.fmt, want.quality, 1, want.region !== null || want.selector !== null);
   let data: Uint8Array;
   const plainViewport = !want.full && want.region === null && want.selector === null;
   if ((want.marks || want.annotate) && plainViewport) {
-    const [[foundRows], captured] = await Promise.all([annotations(ctx, page, want.full, want.full ? null : area), captureShot()]);
+    const [[foundRows], captured] = await Promise.all([annotations(ctx, page, want.full, want.full ? null : area, layout), captureShot()]);
     rows = foundRows;
     data = captured;
   } else {
-    if (want.marks || want.annotate) [rows] = await annotations(ctx, page, want.full, want.full ? null : area);
-    data = await captureShot();
+    let fullClip: Clip | null = null;
+    if (want.marks || want.annotate) {
+      let fullArea: Region | null = null;
+      [rows, , fullArea] = await annotations(ctx, page, want.full, want.full ? null : area, want.full ? null : layout);
+      if (want.full && fullArea !== null) {
+        area = fullArea;
+        fullClip = { x: 0, y: 0, width: fullArea.width, height: fullArea.height, scale: scaleForClip };
+      }
+    }
+    data = await captureShot(fullClip);
   }
   const frame: CoordinateFrame = frameOf(layout.viewport, area, imageSize(data), layout.dpr);
   let marked: Mark[] | null = null;
@@ -382,6 +413,7 @@ async function framedScreenshot(ctx: Ctx, want: Framed): Promise<Result> {
   const file = want.target ? ctx.path(want.target) : defaultPath(ctx, want.fmt === "jpeg" ? "jpg" : "png");
   makeParents(file);
   writeBytes(file, data);
+  rememberShotBytes(ctx.state, file, data, want.fmt);
   const shown = want.target || file;
   const wholeViewport = want.selector === null && !want.full && want.region === null;
   const result: Record<string, unknown> = {
