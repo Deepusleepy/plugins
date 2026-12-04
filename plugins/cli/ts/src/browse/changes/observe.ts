@@ -329,7 +329,11 @@ export class NetworkWatch {
       const busy = this.watching && this.busy();
       const since = now - Math.max(this.lastEvent, started);
       let waiting = this.watching && (busy || since < quiet);
-      if (!waiting && pageBusy !== null) waiting = await pageBusy();
+      if (!waiting && pageBusy !== null) {
+        const beforeBusy = this.lastEvent;
+        waiting = await pageBusy();
+        if (!waiting && this.watching && (this.busy() || this.lastEvent > beforeBusy)) waiting = true;
+      }
       if (!waiting) {
         if (this.ignored > 0) flag("settle_ignored_background", true);
         return true;

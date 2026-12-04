@@ -213,8 +213,10 @@ export class Runner {
 let spare: Runner | null = null;
 let spareTimer: ReturnType<typeof setTimeout> | null = null;
 let spareSchedule: ReturnType<typeof setTimeout> | null = null;
+let sparesStopped = false;
 
 function keepSpare(): void {
+  if (sparesStopped) return;
   if (spareSchedule !== null) clearTimeout(spareSchedule);
   spareSchedule = null;
   if (spareTimer !== null) clearTimeout(spareTimer);
@@ -228,10 +230,10 @@ function keepSpare(): void {
 }
 
 function scheduleSpare(): void {
-  if (spareSchedule !== null || (spare !== null && spare.alive)) return;
+  if (sparesStopped || spareSchedule !== null || (spare !== null && spare.alive)) return;
   spareSchedule = setTimeout(() => {
     spareSchedule = null;
-    if (spare === null || !spare.alive) {
+    if (!sparesStopped && (spare === null || !spare.alive)) {
       try {
         keepSpare();
       } catch {
@@ -242,8 +244,12 @@ function scheduleSpare(): void {
   spareSchedule.unref?.();
 }
 
-export function warmSpare(): void {
-  if (spare === null || !spare.alive) keepSpare();
+export function scheduleWarmSpare(): void {
+  scheduleSpare();
+}
+
+export function hasSpare(): boolean {
+  return spare !== null && spare.alive;
 }
 
 export function takeRunner(): { runner: Runner; warm: boolean } {
@@ -263,6 +269,16 @@ export function dropSpare(): void {
   spareTimer = null;
   spare?.kill();
   spare = null;
+}
+
+export function stopSpares(): void {
+  sparesStopped = true;
+  dropSpare();
+}
+
+export function resetSpares(): void {
+  sparesStopped = false;
+  dropSpare();
 }
 
 type ReplSlot = { runner: Runner; busy: boolean; runs: number };

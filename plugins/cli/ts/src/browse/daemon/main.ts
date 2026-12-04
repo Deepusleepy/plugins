@@ -13,14 +13,33 @@ const REFUSED = "ardia-ts daemon: the browse daemon is started by `ardia browse`
 
 async function readStdin(limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  const buf = Buffer.allocUnsafe(8192);
   let total = 0;
-  for await (const chunk of process.stdin) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
-    chunks.push(bytes);
-    total += bytes.length;
+  for (;;) {
+    let n: number;
+    try {
+      n = fs.readSync(0, buf, 0, buf.length, null);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EINTR") continue;
+      if (code === "EAGAIN") {
+        for await (const chunk of process.stdin) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+          chunks.push(bytes);
+          total += bytes.length;
+          if (total > limit) throw new BadConfig("the config on stdin is too large");
+        }
+        process.stdin.destroy();
+        return chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, total);
+      }
+      throw error;
+    }
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    total += n;
     if (total > limit) throw new BadConfig("the config on stdin is too large");
   }
-  return Buffer.concat(chunks);
+  return chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, total);
 }
 
 function writeStderr(text: string): void {
@@ -77,7 +96,6 @@ export async function daemonMain(argv: string[]): Promise<number> {
     writeStderr(`ardia-ts daemon: ${error instanceof BadConfig ? error.message : "the config on stdin isn't UTF-8 JSON"}\n`);
     return 2;
   }
-  process.stdin.destroy();
   for (const fd of [1, 2]) {
     try {
       nonBlocking(fd);

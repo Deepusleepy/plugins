@@ -28,14 +28,27 @@ import { type Answer, encodeAnswer, joinedBatch, MAX_REQUEST, MAX_RESPONSE, type
 import { redact } from "../../redact.ts";
 import { stripLoneSurrogates } from "../untrusted.ts";
 import { parseText } from "../../json.ts";
-import { dispatch, hooks } from "../commands/all.ts";
+import { dispatch, hooks } from "../commands/index.ts";
 import { Ctx } from "../commands/ctx.ts";
-import { warmSpare } from "../script/host.ts";
+import { resetSpares, scheduleWarmSpare, stopSpares } from "../script/host.ts";
 import { State } from "../state/state.ts";
 import { appCall, appTabMap, resetControlPool } from "../state/apptabs.ts";
 import { heldAppTabs, recentlyUsed, shouldScan, TabHolds } from "./holds.ts";
 import { reportException } from "../../telemetry.ts";
 import { buildStamp, cliVersion } from "../../version.ts";
+
+let commandsReady: Promise<void> | null = null;
+function ensureCommands(): Promise<void> {
+  if (commandsReady === null) {
+    commandsReady = import("../commands/all.ts")
+      .then(() => undefined)
+      .catch((error) => {
+        commandsReady = null;
+        throw error;
+      });
+  }
+  return commandsReady;
+}
 
 export const CONNECTED_IDLE = 30.0;
 export const DEFAULT_DAEMON_IDLE = 3600.0;
@@ -224,6 +237,7 @@ export class Daemon {
 
   private enterStopping(): void {
     this.stopping = true;
+    stopSpares();
     for (const entry of this.persistentSockets) entry.stopAccepting();
     if (this.watchdogState !== "idle") return;
     const id = this.sockId ?? { dev: 0n, ino: 0n };
@@ -260,28 +274,34 @@ export class Daemon {
         ["build", buildStamp()],
       ]),
     );
-    onReady?.();
-    warmSpare();
     const onSignal = () => this.beginStop();
     for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(signal, onSignal);
-    const idle = setInterval(() => this.idleTick().catch((error: unknown) => log.exception("idle check failed", error)), 1000);
-    let watching = false;
-    const watch = setInterval(() => {
-      if (watching) return;
-      watching = true;
-      this.watchTick()
-        .catch((error: unknown) => log.exception("watch failed", error))
-        .finally(() => {
-          watching = false;
-        });
-    }, WATCH_INTERVAL * 1000);
+    let idle: ReturnType<typeof setInterval> | null = null;
+    let watch: ReturnType<typeof setInterval> | null = null;
     try {
+      if (!this.stopping) resetSpares();
+      onReady?.();
+      if (!this.stopping) {
+        void ensureCommands().catch((error: unknown) => log.exception("command preload failed", error));
+        scheduleWarmSpare();
+      }
+      idle = setInterval(() => this.idleTick().catch((error: unknown) => log.exception("idle check failed", error)), 1000);
+      let watching = false;
+      watch = setInterval(() => {
+        if (watching) return;
+        watching = true;
+        this.watchTick()
+          .catch((error: unknown) => log.exception("watch failed", error))
+          .finally(() => {
+            watching = false;
+          });
+      }, WATCH_INTERVAL * 1000);
       await this.stopped;
     } finally {
       this.enterStopping();
       this.server.close();
-      clearInterval(idle);
-      clearInterval(watch);
+      if (idle !== null) clearInterval(idle);
+      if (watch !== null) clearInterval(watch);
       for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.off(signal, onSignal);
     }
     if (this.watchdogState === "failed") return SHUTDOWN_EXIT;
@@ -339,6 +359,7 @@ export class Daemon {
   }
 
   private async cleanupInner(): Promise<void> {
+    stopSpares();
     const entries = [...this.persistentSockets];
     for (const entry of entries) entry.stopAccepting();
     await Promise.allSettled(entries.map((entry) => entry.drain()));
@@ -822,6 +843,7 @@ export class Daemon {
   }
 
   async dispatch(ctx: Ctx, name: string, argv: string[]): Promise<Result> {
+    await ensureCommands();
     return dispatch(ctx, name, argv);
   }
 

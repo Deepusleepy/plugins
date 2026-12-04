@@ -48,7 +48,7 @@ function rememberEnded(ended: Set<string>, session: string): void {
   ended.add(session);
   if (ended.size > ENDED_SESSIONS_KEPT) ended.delete(ended.values().next().value as string);
 }
-const NTH_SUFFIX = /(?:>>)\s*nth=-?\d+\s*$/u;
+export const NTH_SUFFIX = /(?:>>)\s*nth=-?\d+\s*$/u;
 export const UNKNOWN = Symbol("unknown");
 export const NO_PAGE =
   "The user isn't on a web page right now (New Tab or another Ardia view). " +

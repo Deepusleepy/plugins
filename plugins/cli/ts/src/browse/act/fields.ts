@@ -869,8 +869,18 @@ export async function settledSuggestions(page: Page, element: Element, timeout: 
       const [options, items] = await suggestionsNow(page, element);
       if (exactPick(value, items) !== null) return [options, items, false];
     }
-    if (monotonic() >= deadline) return [...(await suggestionsNow(page, element)), false];
-    await sleep(0.1);
+    const left = deadline - monotonic();
+    if (left <= 0) return [...(await suggestionsNow(page, element)), false];
+    let step = 0.1;
+    if (!watch.busy) {
+      const hasChange = watch.changed > 0 && watch.changed >= watch.since;
+      const refTime = hasChange ? watch.changed : value !== null ? Math.max(watch.changed, watch.since) : null;
+      if (refTime !== null && Number.isFinite(watch.now) && Number.isFinite(refTime)) {
+        const remaining = SUGGESTION_SETTLE - (watch.now - refTime) / 1000;
+        if (remaining > 0) step = Math.min(0.1, Math.max(remaining + 0.003, 0.015));
+      }
+    }
+    await sleep(Math.min(step, left));
   }
 }
 

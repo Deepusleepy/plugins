@@ -1,5 +1,5 @@
-import { checkCancelled } from "../cdp/cancel.ts";
-import { BrowseError, ConnectionLost } from "../daemon-errors.ts";
+import { Cancelled, checkCancelled } from "../cdp/cancel.ts";
+import { BrowseError, CdpError, ConnectionLost } from "../daemon-errors.ts";
 import { SNAPSHOT_BOXLESS, SNAPSHOT_FIELD_VALUE } from "../js/index.ts";
 import { add, count, flag } from "../metrics.ts";
 import type { Element, Page } from "../state/page.ts";
@@ -68,6 +68,14 @@ export async function backendsOf(page: Page, frame: string, name: string, limit:
   return ids.map((id) => (id > 0 ? id : (fresh[at++] ?? 0)));
 }
 export const INNER_TEXT = "(el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim()";
+const BATCH_INNER_TEXT = "(...els) => els.map((el) => { try { return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(); } catch { return ''; } })";
+const BATCH_LINK_URLS = "(...els) => els.map((el) => { try { return el.href || null; } catch { return null; } })";
+const BATCH_FIELD_VALUES = `(...els) => { const one = ${SNAPSHOT_FIELD_VALUE}; return els.map((el) => { try { return one(el); } catch { return null; } }); }`;
+const BATCH_CHUNK = 64;
+
+function isTimeoutError(error: unknown): boolean {
+  return (error instanceof BrowseError && error.code === "timeout") || (error instanceof CdpError && /timed out|timeout|busy/iu.test(error.cdpMessage));
+}
 
 export async function settledAll(work: Promise<unknown>[]): Promise<void> {
   await Promise.allSettled(work);
@@ -117,10 +125,47 @@ export async function linkUrls(page: Page, nodes: readonly Node[], frame: string
     seen.add(node);
     if (node.role === "link" && node.backend !== null && node.frame === frame) links.push(node);
   }
-  await mapLimited(links, 16, async (node) => {
+  if (links.length === 0) return;
+  const readOne = async (node: Node, element: Element): Promise<void> => {
+    node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
+  };
+  if (links.length === 1) {
+    const node = links[0]!;
     const element = await page.resolveBackend(node.backend as number, frame, "link");
-    if (element !== null) node.url = (await page.call("(el) => el.href || null", [element], { frame, read: true })) as string | null;
+    if (element !== null) await readOne(node, element);
+    return;
+  }
+  const resolved = await mapLimited(links, 16, async (node) => {
+    try {
+      return { node, element: await page.resolveBackend(node.backend as number, frame, "link") };
+    } catch (error) {
+      if (!quiet(error)) throw error;
+      return { node, element: null };
+    }
   });
+  const present = resolved.filter((item): item is { node: Node; element: Element } => item.element !== null);
+  for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+    const chunk = present.slice(start, start + BATCH_CHUNK);
+    try {
+      const urls = await page.call(BATCH_LINK_URLS, chunk.map((item) => item.element), { frame, read: true });
+      if (Array.isArray(urls)) {
+        chunk.forEach((item, index) => {
+          item.node.url = (urls[index] ?? null) as string | null;
+        });
+        continue;
+      }
+    } catch (error) {
+      if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+      if (isTimeoutError(error)) break;
+    }
+    await mapLimited(chunk, 16, async (item) => {
+      try {
+        await readOne(item.node, item.element);
+      } catch (error) {
+        if (!quiet(error)) throw error;
+      }
+    });
+  }
 }
 
 export type CollectOptions = { modal?: boolean; visible?: boolean; cached?: boolean };
@@ -335,11 +380,17 @@ async function probeDomEpoch(page: Page, frame: string): Promise<DomEpoch | null
   }
 }
 
-export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
+type RawAxFrame = { raw: Record<string, unknown>[]; read: { loader: string | null; session: string | null } };
+
+async function fetchAxTree(page: Page, frame: string): Promise<RawAxFrame> {
   const session = page.sessionFor(frame);
   const read = { loader: page.loader(frame), session: page.frameSessions.get(frame) ?? null };
   const result = await page.send("Accessibility.getFullAXTree", { frameId: frame }, { timeout: 60, session });
-  let raw = isAxList(result["nodes"]) ? result["nodes"] : [];
+  return { raw: isAxList(result["nodes"]) ? result["nodes"] : [], read };
+}
+
+function buildFrameNodes(page: Page, frame: string, ax: RawAxFrame, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Node[] {
+  let raw = ax.raw;
   if (hidden !== null && hidden.size > 0) {
     const cut = pruneHidden(raw, hidden);
     raw = cut.nodes;
@@ -359,9 +410,13 @@ export async function frameNodes(page: Page, frame: string, scopes: number[] | n
     }
   }
   for (const node of walk(nodes)) node.frame = frame;
-  readLoaders.get(page)?.set(frame, read.loader);
-  readIdentities.get(page)?.set(frame, read);
+  readLoaders.get(page)?.set(frame, ax.read.loader);
+  readIdentities.get(page)?.set(frame, ax.read);
   return nodes;
+}
+
+export async function frameNodes(page: Page, frame: string, scopes: number[] | null = null, hidden: ReadonlySet<number> | null = null): Promise<Node[]> {
+  return buildFrameNodes(page, frame, await fetchAxTree(page, frame), scopes, hidden);
 }
 
 export async function scopeElements(state: State, page: Page, selector: string): Promise<[string, Element[]]> {
@@ -385,16 +440,62 @@ export async function scopeElements(state: State, page: Page, selector: string):
   return [frame, elements];
 }
 
+function applyFieldValue(node: Node, raw: unknown): void {
+  if (raw === null || typeof raw !== "object") return;
+  const found = record(raw);
+  if (found["type"]) node.props.set("inputType", found["type"]);
+  if (found["value"] !== null && found["value"] !== undefined) node.value = clipped(String(found["value"]));
+  if (found["required"]) node.props.set("required", true);
+}
+
 export async function fieldValues(page: Page, nodes: readonly Node[]): Promise<void> {
   const fields = [...walk(nodes)].filter((node) => node.props.get("inputType") && node.backend !== null);
+  if (fields.length === 0) return;
+  const byFrame = new Map<string, Node[]>();
+  for (const node of fields) {
+    const frame = node.frame as string;
+    let list = byFrame.get(frame);
+    if (list === undefined) {
+      list = [];
+      byFrame.set(frame, list);
+    }
+    list.push(node);
+  }
   await settledAll(
-    fields.map(async (node) => {
-      const element = await page.resolveBackend(node.backend as number, node.frame as string, "field");
-      if (element === null) return;
-      const found = record(await page.call(SNAPSHOT_FIELD_VALUE, [element], { frame: node.frame, read: true }));
-      if (found["type"]) node.props.set("inputType", found["type"]);
-      if (found["value"] !== null && found["value"] !== undefined) node.value = clipped(String(found["value"]));
-      if (found["required"]) node.props.set("required", true);
+    [...byFrame].map(async ([frame, list]) => {
+      if (list.length === 1) {
+        const node = list[0]!;
+        const element = await page.resolveBackend(node.backend as number, frame, "field");
+        if (element === null) return;
+        applyFieldValue(node, await page.call(SNAPSHOT_FIELD_VALUE, [element], { frame, read: true }));
+        return;
+      }
+      const resolved = new Array<{ node: Node; element: Element } | null>(list.length).fill(null);
+      await settledAll(
+        list.map(async (node, index) => {
+          const element = await page.resolveBackend(node.backend as number, frame, "field");
+          if (element !== null) resolved[index] = { node, element };
+        }),
+      );
+      const present = resolved.filter((item): item is { node: Node; element: Element } => item !== null);
+      for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+        const chunk = present.slice(start, start + BATCH_CHUNK);
+        try {
+          const found = await page.call(BATCH_FIELD_VALUES, chunk.map((item) => item.element), { frame, read: true });
+          if (Array.isArray(found)) {
+            chunk.forEach((item, index) => applyFieldValue(item.node, found[index]));
+            continue;
+          }
+        } catch (error) {
+          if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+          if (isTimeoutError(error)) break;
+        }
+        await settledAll(
+          chunk.map(async (item) => {
+            applyFieldValue(item.node, await page.call(SNAPSHOT_FIELD_VALUE, [item.element], { frame, read: true }));
+          }),
+        );
+      }
     }),
   );
 }
@@ -449,13 +550,18 @@ export async function stitchFrames(page: Page, nodes: Node[], frame: string, pro
     }
     const nextFrontier: Node[] = [];
     await mapLimited(targets, 16, async (target) => {
-      try {
-        const hidden = prober === null ? null : ((await prober.frame(target.child)).extras.get(target.child)?.hidden ?? null);
-        target.node.children = await frameNodes(page, target.child, null, hidden);
-        target.ok = true;
-      } catch (error) {
-        if (!quiet(error)) throw error;
+      const [probeOutcome, axOutcome] = await Promise.allSettled([
+        prober === null ? Promise.resolve(null) : prober.frame(target.child),
+        fetchAxTree(page, target.child),
+      ]);
+      for (const outcome of [probeOutcome, axOutcome]) {
+        if (outcome.status === "rejected" && !quiet(outcome.reason)) throw outcome.reason;
       }
+      if (probeOutcome.status === "rejected" || axOutcome.status === "rejected") return;
+      const probed = probeOutcome.value;
+      const hidden = probed === null ? null : (probed.extras.get(target.child)?.hidden ?? null);
+      target.node.children = buildFrameNodes(page, target.child, axOutcome.value, null, hidden);
+      target.ok = true;
     });
     for (const { node, child, ok } of targets) {
       if (!ok) continue;
@@ -593,34 +699,49 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
   const unclickable = new Map<string, Set<number>>();
   let preloadedFrame: string | null = null;
   let preloadedProbes: Promise<PromiseSettledResult<unknown>[]> | null = null;
-  if (top !== null && top.modal !== null && !scopes) {
-    nodes = await frameNodes(page, frame, [top.modal], hidden);
-    modalScoped = nodes.length > 0;
-    if (!modalScoped) nodes = await frameNodes(page, frame, null, hidden);
-  } else if (scopes) {
-    nodes = await frameNodes(page, frame, scopes, hidden);
-  } else {
-    preloadedFrame = frame;
-    const preTasks: Promise<unknown>[] = [boxless(page, frame).then((set) => unclickable.set(frame, set))];
-    if (cursor) preTasks.push(clickableMap(page, frame).then((map) => clickable.set(frame, map)));
-    preloadedProbes = Promise.allSettled(preTasks);
-    nodes = await frameNodes(page, frame, null, hidden);
+  let preloadedDrained = false;
+  let oopifFrames = 0;
+  try {
+    if (!scopes) {
+      preloadedFrame = frame;
+      const preTasks: Promise<unknown>[] = [boxless(page, frame).then((set) => unclickable.set(frame, set))];
+      if (cursor) preTasks.push(clickableMap(page, frame).then((map) => clickable.set(frame, map)));
+      preloadedProbes = Promise.allSettled(preTasks);
+    }
+    const ax = await fetchAxTree(page, frame);
+    if (top !== null && top.modal !== null && !scopes) {
+      const tally = pruned.get(page);
+      const savedDropped = tally?.dropped ?? 0;
+      nodes = buildFrameNodes(page, frame, ax, [top.modal], hidden);
+      modalScoped = nodes.length > 0;
+      if (!modalScoped) {
+        if (tally !== undefined) tally.dropped = savedDropped;
+        nodes = buildFrameNodes(page, frame, ax, null, hidden);
+      }
+    } else if (scopes) {
+      nodes = buildFrameNodes(page, frame, ax, scopes, hidden);
+    } else {
+      nodes = buildFrameNodes(page, frame, ax, null, hidden);
+    }
+    if (scopes && nodes.length === 0) {
+      const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
+      throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
+    }
+    oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null)).oopifs;
+    if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
+    const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
+    const remainingFrames = preloadedFrame === null ? framesUsed : framesUsed.filter((used) => used !== preloadedFrame);
+    const clickResults = cursor ? remainingFrames.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
+    const boxlessResults = remainingFrames.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
+    const [preOutcomes, restOutcomes] = await Promise.all([
+      preloadedProbes ?? Promise.resolve([]),
+      Promise.allSettled([...clickResults, ...boxlessResults]),
+    ]);
+    preloadedDrained = true;
+    for (const outcome of [...preOutcomes, ...restOutcomes]) if (outcome.status === "rejected") throw outcome.reason;
+  } finally {
+    if (!preloadedDrained && preloadedProbes !== null) await preloadedProbes;
   }
-  if (scopes && nodes.length === 0) {
-    const many = scopes.length > 1 ? `all ${scopes.length} elements matching it are` : "the element matching it is";
-    throw new BrowseError(`Nothing in the accessibility tree under ${selector}: ${many} hidden or empty`);
-  }
-  const oopifFrames = (await stitchFrames(page, nodes, frame, options.visible ? prober : null)).oopifs;
-  if (oopifFrames > 0) count("snapshot_oopif_count", oopifFrames);
-  const framesUsed = [...new Set([...walk(nodes)].map((node) => node.frame as string))];
-  const remainingFrames = preloadedFrame === null ? framesUsed : framesUsed.filter((used) => used !== preloadedFrame);
-  const clickResults = cursor ? remainingFrames.map((used) => clickableMap(page, used).then((map) => clickable.set(used, map))) : [];
-  const boxlessResults = remainingFrames.map((used) => boxless(page, used).then((set) => unclickable.set(used, set)));
-  const [preOutcomes, restOutcomes] = await Promise.all([
-    preloadedProbes ?? Promise.resolve([]),
-    Promise.allSettled([...clickResults, ...boxlessResults]),
-  ]);
-  for (const outcome of [...preOutcomes, ...restOutcomes]) if (outcome.status === "rejected") throw outcome.reason;
   if (cursor && prober !== null) {
     for (const probed of prober.probed.values()) {
       for (const [used, extras] of (await probed).extras) {
@@ -642,15 +763,62 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
     }
   }
   if (unnamedClickables.length > 0) {
-    await mapLimited(unnamedClickables, 16, async (node) => {
-      try {
-        const element = await page.resolveBackend(node.backend as number, node.frame as string, "clickable");
-        if (element !== null) {
-          const text = await page.call(INNER_TEXT, [element], { frame: node.frame, read: true });
-          node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+    const unnamedByFrame = new Map<string, Node[]>();
+    for (const node of unnamedClickables) {
+      const used = node.frame as string;
+      let list = unnamedByFrame.get(used);
+      if (list === undefined) {
+        list = [];
+        unnamedByFrame.set(used, list);
+      }
+      list.push(node);
+    }
+    await mapLimited([...unnamedByFrame], 16, async ([used, list]) => {
+      if (list.length === 1) {
+        const node = list[0]!;
+        try {
+          const element = await page.resolveBackend(node.backend as number, used, "clickable");
+          if (element !== null) {
+            const text = await page.call(INNER_TEXT, [element], { frame: used, read: true });
+            node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+          }
+        } catch (error) {
+          if (!quiet(error)) throw error;
         }
-      } catch (error) {
-        if (!quiet(error)) throw error;
+        return;
+      }
+      const resolved = await mapLimited(list, 16, async (node) => {
+        try {
+          return { node, element: await page.resolveBackend(node.backend as number, used, "clickable") };
+        } catch (error) {
+          if (!quiet(error)) throw error;
+          return { node, element: null };
+        }
+      });
+      const present = resolved.filter((item): item is { node: Node; element: Element } => item.element !== null);
+      for (let start = 0; start < present.length; start += BATCH_CHUNK) {
+        const chunk = present.slice(start, start + BATCH_CHUNK);
+        try {
+          const texts = await page.call(BATCH_INNER_TEXT, chunk.map((item) => item.element), { frame: used, read: true });
+          if (Array.isArray(texts)) {
+            chunk.forEach((item, index) => {
+              const text = texts[index];
+              item.node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+            });
+            continue;
+          }
+        } catch (error) {
+          if (error instanceof ConnectionLost || error instanceof Cancelled) throw error;
+          if (isTimeoutError(error)) break;
+        }
+        await mapLimited(chunk, 16, async (item) => {
+          try {
+            const text = await page.call(INNER_TEXT, [item.element], { frame: used, read: true });
+            item.node.name = clipped(typeof text === "string" ? text : text ? String(text) : "");
+          } catch (error) {
+            if (!quiet(error)) throw error;
+          }
+        });
       }
     });
     checkCancelled();
