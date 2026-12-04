@@ -54,6 +54,7 @@ export const CONNECTED_IDLE = 30.0;
 export const DEFAULT_DAEMON_IDLE = 3600.0;
 export const SETTLE_TIMEOUT = 5.0;
 export const CLEANUP_TIMEOUT = 10.0;
+export const SOCKET_DRAIN_TIMEOUT = 2.0;
 export const WATCH_INTERVAL = 2.0;
 export const EXIT_GRACE = 3.0;
 export const READ_TIMEOUT = 30.0;
@@ -106,6 +107,7 @@ export class Daemon {
   settleTimeout = SETTLE_TIMEOUT;
   cleanupTimeout = CLEANUP_TIMEOUT;
   closeTimeout = CLEANUP_TIMEOUT;
+  socketDrainTimeout = SOCKET_DRAIN_TIMEOUT;
   closeWait = BEHIND_SCRIPT_WAIT;
   watchdog: { arm(dir: number, name: string, dev: bigint, ino: bigint, ms: number, code: number): number; disarm(): number } = {
     arm: armWatchdog,
@@ -362,7 +364,7 @@ export class Daemon {
     stopSpares();
     const entries = [...this.persistentSockets];
     for (const entry of entries) entry.stopAccepting();
-    await Promise.allSettled(entries.map((entry) => entry.drain()));
+    await within(Promise.allSettled(entries.map((entry) => entry.drain())), this.socketDrainTimeout);
     for (const entry of entries) entry.destroy();
     this.persistentSockets.clear();
     await this.holds.close();

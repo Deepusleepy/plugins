@@ -10,7 +10,7 @@ import { Found } from "../browse/args.ts";
 import { answerDeadline } from "../browse/deadline.ts";
 import { awaitDaemon, DaemonDidNotStart, spawnDaemon } from "../browse/daemon/spawn.ts";
 import { BrowseError, gone, PythonCrash, stalled } from "../browse/errors.ts";
-import { Absent, CONNECT_WAIT_MS, connect, exchange, Link, MAX_RESPONSE } from "../browse/exchange.ts";
+import { Absent, CONNECT_WAIT_MS, connect, exchange, Link, MAX_RESPONSE, type Withdraw } from "../browse/exchange.ts";
 import { pluginMode } from "../browse/route.ts";
 import { agentEnv, type Endpoint, endpointChoice, endpointKey, envSession, namespaceName, optionsFrom, Refused, rootOf, sessionKey, sessionName, sessionOwner, splitUrl } from "../browse/request.ts";
 import { autoSessionsOn, claimAutoSession } from "../browse/serve.ts";
@@ -230,7 +230,11 @@ class PersistentDaemonConn {
   }
 
   get alive(): boolean {
-    return !this.closed && !this.retired && this.link.socket !== undefined && !this.link.got.ended;
+    return this.open && !this.retired;
+  }
+
+  private get open(): boolean {
+    return !this.closed && this.link.socket !== undefined && !this.link.got.ended;
   }
 
   retire(): void {
@@ -332,18 +336,26 @@ class PersistentDaemonConn {
     if (signal?.aborted) return Promise.reject(new BrowseError("cancelled", 130, "interrupted"));
     if (!this.alive) return Promise.reject(new ReusedBeforeWriteError(command));
     return new Promise<DaemonAnswer>((resolve, reject) => {
+      let withdraw: Withdraw = () => false;
+      const abandon = () => {
+        if (withdraw()) {
+          this.bumpRef();
+          return;
+        }
+        if (this.open) this.link.send(Buffer.from(`{"cancel":${reqId}}\n`, "utf8"));
+        if (allowUntagged) this.retire();
+        this.bumpRef();
+      };
       const onAbort = () => {
         if (!this.pending.delete(reqId)) return;
         clearTimeout(timer);
-        if (this.alive) this.link.send(Buffer.from(`{"cancel":${reqId}}\n`, "utf8"));
-        this.bumpRef();
+        abandon();
         reject(new BrowseError("cancelled", 130, "interrupted"));
       };
       const timer = setTimeout(() => {
         if (!this.pending.delete(reqId)) return;
         signal?.removeEventListener("abort", onAbort);
-        if (this.alive) this.link.send(Buffer.from(`{"cancel":${reqId}}\n`, "utf8"));
-        this.bumpRef();
+        abandon();
         reject(stalled(command, seconds));
       }, Math.max(1, seconds * 1000));
       const cleanup = () => signal?.removeEventListener("abort", onAbort);
@@ -351,7 +363,7 @@ class PersistentDaemonConn {
       this.pending.set(reqId, entry);
       signal?.addEventListener("abort", onAbort, { once: true });
       this.bumpRef();
-      this.link.send(line, () => {
+      withdraw = this.link.send(line, () => {
         entry.flushed = true;
       });
     });

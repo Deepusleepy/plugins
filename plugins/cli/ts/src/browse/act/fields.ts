@@ -49,6 +49,7 @@ const NOT_EDITABLE_FACTS = `(el) => ({ role: (el.getAttribute("role") || el.tagN
 export type Item = { text: string; exact?: string[]; pieces?: string[] };
 export type Guard = (() => Promise<void>) | null;
 export type Stored = string | Record<string, unknown> | null;
+export type TargetGuard = { assert: (facts: Record<string, unknown>) => void; followsOverlay: boolean };
 
 export const FIELD_FACTS =
   "(el) => Object.assign(ardiaBrowse.info(el), { kind: ardiaBrowse.comboKind(el), shown: document.visibilityState !== 'hidden', filter: ardiaBrowse.filterField(el), ident: { id: el.getAttribute('id') || '', name: el.getAttribute('name') || '', placeholder: el.getAttribute('placeholder') || '', ariaLabel: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' } })";
@@ -70,6 +71,13 @@ export async function fieldFactsWithIdent(page: Page, element: Element): Promise
 
 async function info(page: Page, element: Element): Promise<Record<string, unknown>> {
   return asRecord(await page.call("(el) => ardiaBrowse.info(el)", [element], { frame: element.frame }));
+}
+
+async function followedFacts(page: Page, element: Element, target: TargetGuard | null): Promise<Record<string, unknown>> {
+  if (target === null || target.followsOverlay) return info(page, element);
+  const facts = await fieldFactsWithIdent(page, element);
+  target.assert(facts);
+  return facts;
 }
 
 export async function focusField(page: Page, element: Element, facts: Record<string, unknown>, humanize: boolean, tolerateDetach = false): Promise<void> {
@@ -170,7 +178,7 @@ async function fillStandard(
   initialFacts: Record<string, unknown>,
   initialRetargeted: boolean,
   initialSecret: boolean,
-  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+  target: TargetGuard | null = null,
 ): Promise<Filled> {
   let element = given;
   let facts = initialFacts;
@@ -179,18 +187,19 @@ async function fillStandard(
   await focusField(page, element, facts, humanize, true);
   let replaced: boolean;
   [element, replaced] = await settleFocus(page, element, loader);
+  if (replaced && target !== null) {
+    facts = await fieldFactsWithIdent(page, element);
+    secret ||= secretField(facts);
+    target.assert(facts);
+  }
   const followed = await overlayInput(page, element);
   if (followed !== null) {
     flag("fill_followed_focus", true);
     element = followed;
     replaced = true;
-    facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
-    secret ||= secretField(facts);
-  } else if (replaced && assertTarget !== null) {
-    facts = await fieldFactsWithIdent(page, element);
+    facts = await followedFacts(page, element, target);
     secret ||= secretField(facts);
   }
-  if (replaced && assertTarget !== null) assertTarget(facts);
   const retargeted = initialRetargeted || replaced;
   secret = await latchSecret(page, element, secret);
   await clearField(page, element, humanize);
@@ -207,7 +216,7 @@ export async function fill(
   guard: Guard = null,
   known: Record<string, unknown> | null = null,
   initialSecret = false,
-  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+  target: TargetGuard | null = null,
 ): Promise<Filled> {
   let element = given;
   let facts = known ?? (await info(page, element));
@@ -226,8 +235,7 @@ export async function fill(
     flag("fill_followed_focus", true);
     element = opened;
     retargeted = true;
-    facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
-    if (assertTarget !== null) assertTarget(facts);
+    facts = await followedFacts(page, element, target);
     secret ||= secretField(facts);
   }
   if (facts["tag"] === "input" && SET_DIRECTLY.has(String(facts["type"]))) {
@@ -235,9 +243,9 @@ export async function fill(
     return [retargeted, await setValue(page, element, String(facts["type"]), text, hidden), null];
   }
   if (guard === null && plainBatchField(facts, humanize)) {
-    return fillPlainFast(page, element, text, facts, retargeted, secret, assertTarget);
+    return fillPlainFast(page, element, text, facts, retargeted, secret, target);
   }
-  return fillStandard(page, element, text, humanize, guard, facts, retargeted, secret, assertTarget);
+  return fillStandard(page, element, text, humanize, guard, facts, retargeted, secret, target);
 }
 
 const BATCH_POST_FOCUS = `(el, initialText) => {
@@ -328,7 +336,7 @@ async function fillPlainFast(
   known: Record<string, unknown>,
   retargeted: boolean,
   initialSecret: boolean,
-  assertTarget: ((facts: Record<string, unknown>) => void) | null = null,
+  target: TargetGuard | null = null,
 ): Promise<Filled> {
   const loader = page.loader(given.frame);
   await focusField(page, given, known, false, true);
@@ -339,7 +347,7 @@ async function fillPlainFast(
     probe = asRecord(await page.call(BATCH_POST_FOCUS, [given, firstChunk], { frame: given.frame }));
   } catch (error) {
     if (error instanceof OutcomeUnknown || error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
-    return fillStandard(page, given, text, false, null, known, retargeted, initialSecret, assertTarget);
+    return fillStandard(page, given, text, false, null, known, retargeted, initialSecret, target);
   }
   if (!probe["connected"] || probe["overlay"]) {
     let element = given;
@@ -347,18 +355,19 @@ async function fillPlainFast(
     let facts = known;
     let secret = initialSecret || secretField(facts);
     if (!probe["connected"]) [element, replaced] = await settleFocus(page, element, loader);
+    if (replaced && target !== null) {
+      facts = await fieldFactsWithIdent(page, element);
+      secret ||= secretField(facts);
+      target.assert(facts);
+    }
     const followed = await overlayInput(page, element);
     if (followed !== null) {
       flag("fill_followed_focus", true);
       element = followed;
       replaced = true;
-      facts = assertTarget !== null ? await fieldFactsWithIdent(page, element) : await info(page, element);
-      secret ||= secretField(facts);
-    } else if (replaced && assertTarget !== null) {
-      facts = await fieldFactsWithIdent(page, element);
+      facts = await followedFacts(page, element, target);
       secret ||= secretField(facts);
     }
-    if (replaced && assertTarget !== null) assertTarget(facts);
     secret = await latchSecret(page, element, secret);
     await clearField(page, element, false);
     if (text && insertsAtOnce(facts, false, null)) await insertThenFinalKey(page, element, text);
@@ -474,8 +483,8 @@ async function fillPlainFast(
   return [retargeted, null, await readBack(page, given, text, secret)];
 }
 
-export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>): Promise<boolean> {
-  const [retargeted] = await fill(page, given, text, humanize, null, known);
+export async function fillBatchField(page: Page, given: Element, text: string, humanize: boolean, known: Record<string, unknown>, target: TargetGuard | null = null): Promise<boolean> {
+  const [retargeted] = await fill(page, given, text, humanize, null, known, false, target);
   return retargeted;
 }
 

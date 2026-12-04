@@ -25,6 +25,10 @@ type FdSocketHandlers = {
 };
 const connectSocket = bunConnect as unknown as (options: { fd: number; allowHalfOpen: boolean; socket: FdSocketHandlers }) => Promise<Socket>;
 
+type QueuedFrame = { bytes: Uint8Array; started: boolean; flushed?: () => void };
+
+export type Withdraw = () => boolean;
+
 export class Link {
   readonly got: Received = { chunks: [], size: 0, ended: false, failure: undefined, lineEnded: false, tooLarge: false };
   limit = MAX_RESPONSE;
@@ -32,7 +36,7 @@ export class Link {
   socket: Socket | undefined;
   onChunk: ((chunk: Uint8Array) => void) | undefined;
   onEnd: ((failure?: string) => void) | undefined;
-  private readonly writeQueue: { bytes: Uint8Array; flushed?: () => void }[] = [];
+  private readonly writeQueue: QueuedFrame[] = [];
 
   wake(): void {
     this.waking?.();
@@ -59,21 +63,30 @@ export class Link {
     this.wake();
   }
 
-  send(bytes: Uint8Array, flushed?: () => void): void {
-    this.writeQueue.push(flushed === undefined ? { bytes } : { bytes, flushed });
+  send(bytes: Uint8Array, flushed?: () => void): Withdraw {
+    const frame: QueuedFrame = flushed === undefined ? { bytes, started: false } : { bytes, started: false, flushed };
+    this.writeQueue.push(frame);
     this.drain();
+    return () => {
+      if (frame.started) return false;
+      const index = this.writeQueue.indexOf(frame);
+      if (index < 0) return false;
+      this.writeQueue.splice(index, 1);
+      return true;
+    };
   }
 
   drain(): void {
     const socket = this.socket;
     if (socket === undefined) return;
     while (this.writeQueue.length > 0) {
-      const head = this.writeQueue[0] as { bytes: Uint8Array; flushed?: () => void };
+      const head = this.writeQueue[0] as QueuedFrame;
       const wrote = socket.write(head.bytes);
       if (wrote < 0) {
         this.ended("EPIPE");
         return;
       }
+      if (wrote > 0) head.started = true;
       if (wrote < head.bytes.length) {
         head.bytes = head.bytes.subarray(wrote);
         return;

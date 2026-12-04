@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -18,6 +19,12 @@ import { worktreeRoot } from "../src/browse/session.ts";
 import { Element } from "../src/browse/state/page.ts";
 import { dumps } from "../src/json.ts";
 import { cleanup, rig } from "./m3/capture-helpers.ts";
+import { Link } from "../src/browse/exchange.ts";
+import { markSecret } from "../src/browse/state/secrets.ts";
+import { Found } from "../src/browse/args.ts";
+import { SessionDaemon } from "../src/mcp/index.ts";
+import type { Page } from "../src/browse/state/page.ts";
+import type { State } from "../src/browse/state/state.ts";
 
 describe("P1 review fixes", () => {
   test("fillFormBatch refuses repair when matching rows lack a unique id or name", async () => {
@@ -419,6 +426,455 @@ describe("P1 review fixes", () => {
     } finally {
       cleanup();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+type FakeIdent = { id: string; name: string; placeholder: string };
+type FakeField = { ident: FakeIdent; value: string };
+
+const EMAIL_IDENT: FakeIdent = { id: "email", name: "email", placeholder: "Email" };
+
+function objectBackend(objectId: unknown): number {
+  const match = /^obj-(\d+)$/u.exec(String(objectId ?? ""));
+  return match ? Number(match[1]) : -1;
+}
+
+async function formRig(options: {
+  fields: Record<number, FakeField>;
+  first: number;
+  onConnectedCheck?: (backend: number) => boolean;
+  onLocate?: (calls: number) => number;
+  focusLost?: { from: number; to: number };
+}) {
+  const fields = options.fields;
+  let current = options.first;
+  let focused = -1;
+  let locateCalls = 0;
+  let replacedFocus = false;
+  const writes: { backend: number; text: string }[] = [];
+  const counts = { input: 0, beforeinput: 0, keydown: 0, keyup: 0 };
+  const type = (text: string) => {
+    const field = fields[focused];
+    if (field !== undefined) field.value += text;
+    writes.push({ backend: focused, text });
+  };
+  const factsOf = (backend: number) => {
+    const field = fields[backend] as FakeField;
+    return {
+      tag: "input",
+      type: "email",
+      editable: true,
+      disabled: false,
+      value: field.value,
+      focused: true,
+      connected: true,
+      kind: null,
+      shown: true,
+      filter: false,
+      ident: { ...field.ident, ariaLabel: "", title: "", uniqueId: true, uniqueName: true, rootId: "doc" },
+    };
+  };
+  const { ctx } = rig((method, params) => {
+    if (method === "Runtime.callFunctionOn") {
+      const fn = String(params["functionDeclaration"] ?? "");
+      const args = Array.isArray(params["arguments"]) ? (params["arguments"] as Record<string, unknown>[]) : [];
+      const target = objectBackend(args[0]?.["objectId"]);
+      if (fn.includes("uniqueId")) return { result: { value: factsOf(target) } };
+      if (fn.includes("findLabel")) return { result: { type: "object", objectId: `obj-${current}` } };
+      if (fn === "(el) => Boolean(el && el.isConnected)") return { result: { value: options.onConnectedCheck?.(target) ?? true } };
+      if (fn === "(el) => el.isConnected") return { result: { value: !(options.focusLost && target === options.focusLost.from) } };
+      if (options.focusLost && fn.includes("keys.some(")) {
+        replacedFocus = true;
+        return { result: { type: "object", objectId: `obj-${options.focusLost.to}` } };
+      }
+      if (fn.includes("overlay: true")) {
+        if (options.focusLost && target === options.focusLost.from) return { result: { value: { connected: false } } };
+        const field = fields[target] as FakeField;
+        return {
+          result: {
+            value: { connected: true, overlay: false, holdsFocus: true, secret: false, hasValue: Boolean(field.value), counts: { ...counts }, textReady: true },
+          },
+        };
+      }
+      if (fn.includes("if (holdsFocus && lastText)")) return { result: { value: { holdsFocus: true, counts: { ...counts }, textReady: true } } };
+      if (fn.includes("ardiaBrowseInputWatch")) return { result: { value: { ...counts } } };
+      if (fn.includes("visibilityState") || fn.includes("document.hasFocus()") || fn.includes("activeElement")) return { result: { value: true } };
+      const value = fields[target]?.value ?? "";
+      return { result: { value: { value, text: value, secret: false, editable: true } } };
+    }
+    if (method === "DOM.describeNode") return { node: { backendNodeId: objectBackend(params["objectId"]) } };
+    if (method === "DOM.focus") {
+      focused = Number(params["backendNodeId"]);
+      return {};
+    }
+    if (method === "Input.insertText") {
+      type(String(params["text"] ?? ""));
+      counts.beforeinput += 1;
+      counts.input += 1;
+      return {};
+    }
+    if (method === "Input.dispatchKeyEvent") {
+      const kind = String(params["type"] ?? "");
+      if (kind === "keyDown" || kind === "rawKeyDown") {
+        counts.keydown += 1;
+        if (typeof params["text"] === "string" && params["text"]) type(params["text"]);
+      }
+      if (kind === "keyUp") counts.keyup += 1;
+      return {};
+    }
+    return undefined;
+  });
+  ctx.options["no_changes"] = false;
+  ctx.options["settle_only"] = true;
+  const activePage = await ctx.state.page();
+  (activePage as unknown as { input: Input }).input = new Input(activePage);
+  activePage.requireVisible = async () => {};
+  ctx.state.locate = async (sel, pg) => {
+    locateCalls += 1;
+    if (options.onLocate) current = options.onLocate(locateCalls);
+    if (sel === "Email") throw new BrowseError(`Element not found: ${sel}`, null, "not_found");
+    const page = pg ?? activePage;
+    return [page, new Element(page.mainFrame as string, `obj-${current}`, current, sel)];
+  };
+  return {
+    ctx: new Ctx(ctx.state, ctx.options, ctx.cwd, ctx.env, null, "fill"),
+    writes,
+    fields,
+    replaced: () => replacedFocus,
+    setCurrent: (backend: number) => {
+      current = backend;
+    },
+  };
+}
+
+async function caught(work: Promise<unknown>): Promise<unknown> {
+  try {
+    await work;
+    return null;
+  } catch (error) {
+    return error;
+  }
+}
+
+describe("P1 CodeRabbit review fixes", () => {
+  test("a batch fill refuses to type into a field that took focus but only shares the placeholder", async () => {
+    const form = await formRig({
+      first: 101,
+      fields: {
+        101: { ident: EMAIL_IDENT, value: "" },
+        303: { ident: { id: "promo", name: "promo", placeholder: "Email" }, value: "" },
+      },
+      focusLost: { from: 101, to: 303 },
+    });
+    try {
+      const error = await caught(fillFormBatch(form.ctx, [["#email", "user@example.com"]]));
+      expect(form.replaced()).toBe(true);
+      expect(error).toBeInstanceOf(BrowseError);
+      expect((error as BrowseError).code).toBe("element_replaced");
+      expect(form.writes).toEqual([]);
+      expect(form.fields[303]?.value).toBe("");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("repair finds a field that was filled by its label after the page replaces it", async () => {
+    const form = await formRig({
+      first: 101,
+      fields: {
+        101: { ident: EMAIL_IDENT, value: "" },
+        202: { ident: EMAIL_IDENT, value: "" },
+      },
+      onConnectedCheck: (backend) => {
+        if (backend !== 101) return true;
+        form.setCurrent(202);
+        return false;
+      },
+    });
+    try {
+      const result = await fillFormBatch(form.ctx, [["Email", "a@b.co"]]);
+      expect(result.data).toMatchObject({ filled: 1 });
+      expect(form.fields[202]?.value).toBe("a@b.co");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("repair restores only the latest write when one field was written twice and replaced twice", async () => {
+    let replacedForRepair = false;
+    const form = await formRig({
+      first: 101,
+      fields: {
+        101: { ident: EMAIL_IDENT, value: "" },
+        202: { ident: EMAIL_IDENT, value: "" },
+        303: { ident: EMAIL_IDENT, value: "" },
+      },
+      onLocate: (calls) => (calls === 1 ? 101 : replacedForRepair ? 303 : 202),
+      onConnectedCheck: (backend) => {
+        replacedForRepair = true;
+        return backend === 303;
+      },
+    });
+    try {
+      await fillFormBatch(form.ctx, [
+        ["#email", "old"],
+        ["#email", "new"],
+      ]);
+      expect(form.fields[101]?.value).toBe("old");
+      expect(form.fields[202]?.value).toBe("new");
+      expect(form.fields[303]?.value).toBe("new");
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("daemon cleanup stops waiting for a persistent client that never drains and still disconnects", async () => {
+    const tmp = fs.realpathSync(fs.mkdtempSync(path.join("/tmp", "ardia-p1-drain-")));
+    fs.mkdirSync(path.join(tmp, "Browse"), { recursive: true, mode: 0o700 });
+    fs.chmodSync(tmp, 0o700);
+    const key = "0123456789abcdef01234567";
+    const cfg = new Map<string, unknown>([
+      ["session", "p1-drain"],
+      ["namespace", "default"],
+      ["key", key],
+      ["data_root", tmp],
+      ["ws", null],
+      ["port", null],
+      ["data_dir", null],
+      ["endpoint_label", "test"],
+      ["idle_timeout_ms", 60000n],
+      ["debug", false],
+      ["no_auto_dialog", false],
+      ["pin_tab", null],
+      ["for_plugin", false],
+      ["owner", key],
+    ]);
+    const daemon = new Daemon(parseConfig(dumps(cfg as never, "spaced")));
+    try {
+      let destroyed = false;
+      let disconnected = false;
+      const internals = daemon as unknown as {
+        socketDrainTimeout: number;
+        persistentSockets: Set<{ stopAccepting: () => void; drain: () => Promise<void>; destroy: () => void }>;
+        cleanupInner: () => Promise<void>;
+        state: { disconnect: () => Promise<void> };
+      };
+      internals.socketDrainTimeout = 0.05;
+      internals.persistentSockets.add({
+        stopAccepting: () => {},
+        drain: () => new Promise<void>(() => {}),
+        destroy: () => {
+          destroyed = true;
+        },
+      });
+      const disconnect = internals.state.disconnect.bind(internals.state);
+      internals.state.disconnect = async () => {
+        disconnected = true;
+        await disconnect();
+      };
+      const outcome = await Promise.race([
+        internals.cleanupInner().then(() => "done"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("stuck"), 2000)),
+      ]);
+      expect(outcome).toBe("done");
+      expect(destroyed).toBe(true);
+      expect(disconnected).toBe(true);
+    } finally {
+      if (daemon.lockFd !== null) fs.closeSync(daemon.lockFd);
+      fs.closeSync(daemon.dirFd);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("a queued frame that never reached the socket can be withdrawn, but a partly written one cannot", () => {
+    const wire: number[] = [];
+    let room = 3;
+    const link = new Link();
+    link.socket = {
+      write: (bytes: Uint8Array) => {
+        const taken = Math.min(room, bytes.length);
+        wire.push(...bytes.subarray(0, taken));
+        room -= taken;
+        return taken;
+      },
+      terminate: () => {},
+    } as unknown as Link["socket"];
+    const withdrawFirst = link.send(new TextEncoder().encode("first-frame\n"));
+    const withdrawSecond = link.send(new TextEncoder().encode("second-frame\n"));
+    expect(withdrawSecond()).toBe(true);
+    expect(withdrawFirst()).toBe(false);
+    room = 1000;
+    link.drain();
+    expect(new TextDecoder().decode(new Uint8Array(wire))).toBe("first-frame\n");
+    expect(withdrawSecond()).toBe(false);
+  });
+
+  test("a snapshot masks a field marked secret while the cache probe was running", async () => {
+    let probes = 0;
+    let state: State;
+    const domEpoch = { epoch: 1, url: "https://example.test/", title: "Home", sx: 0, sy: 0, vw: 1280, vh: 800, activeTag: "BODY", activeId: "", formHash: 1, styleHash: 1 };
+    const page = {
+      targetId: "T-mask",
+      mainFrame: "F1",
+      frames: new Map([["F1", { id: "F1", url: "https://example.test/", loader: "L1", parent: null, name: "", origin: "https://example.test" }]]),
+      frameSessions: new Map<string, string>(),
+      mutationEpoch: 0,
+      frameTreeSettled: true,
+      refreshFrames: async () => page.frames,
+      sessionFor: () => null,
+      loader: () => "L1",
+      send: async (method: string) => {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "Home" }, backendDOMNodeId: 1, childIds: ["2"] },
+              { nodeId: "2", role: { value: "textbox" }, name: { value: "Note" }, value: { value: "hunter2" }, backendDOMNodeId: 11, childIds: [] },
+            ],
+          };
+        }
+        return {};
+      },
+      call: async (fn: string) => {
+        if (fn.includes("__ardiaDomEpoch")) {
+          probes += 1;
+          if (probes === 2) markSecret(state, page, "F1", "L1", 11);
+          return { ...domEpoch };
+        }
+        if (fn.includes("ardiaBrowse.clickables")) return { known: [], hints: [], fresh: 0, title: "Home" };
+        return [];
+      },
+      elementsFrom: async () => [],
+    } as unknown as Page;
+    state = {
+      instance: "i-mask",
+      refs: new Map(),
+      frameFor: () => "F1",
+      refForNode: (_p: Page, _f: string, backend: number) => `e${backend}`,
+      knownRef: () => null,
+    } as unknown as State;
+    const nodes = await collect(state, page, null, true, { cached: true });
+    expect(probes).toBe(2);
+    const values: string[] = [];
+    const visit = (list: readonly { value?: string | null; children: readonly unknown[] }[]) => {
+      for (const node of list) {
+        if (node.value) values.push(node.value);
+        visit(node.children as never);
+      }
+    };
+    visit(nodes as never);
+    expect(values.length).toBeGreaterThan(0);
+    expect(values.filter((value) => value !== "•••••••")).toEqual([]);
+  });
+
+  function closeServer(server: net.Server, sockets: Set<net.Socket>): Promise<void> {
+    for (const socket of sockets) socket.destroy();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  test("an aborted keep-alive probe retires its socket so the next probe can't take its untagged reply", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ardia-p1-probe-"));
+    const sockPath = path.join(dir, "d.sock");
+    let connections = 0;
+    const sockets = new Set<net.Socket>();
+    const server = net.createServer((conn) => {
+      const connNo = ++connections;
+      sockets.add(conn);
+      conn.on("close", () => sockets.delete(conn));
+      conn.on("error", () => {});
+      let buf = "";
+      conn.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+          const req = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          buf = buf.slice(nl + 1);
+          if (typeof req["cancel"] === "number") continue;
+          const argv = req["argv"] as string[];
+          const reqId = req["req_id"] as number;
+          if (argv[0] === "abandoned") {
+            setTimeout(() => {
+              if (!conn.destroyed) conn.write(`${JSON.stringify({ exit: 0, out: "abandoned\n", err: "" })}\n`);
+            }, 120);
+          } else {
+            setTimeout(() => {
+              if (!conn.destroyed) conn.write(`${JSON.stringify({ exit: 0, out: `ok:${argv[0]}:${connNo}\n`, err: "", req_id: reqId })}\n`);
+            }, 250);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const daemon = new SessionDaemon(new Found(), sockPath);
+    try {
+      const stop = new AbortController();
+      const first = daemon.run({ argv: ["abandoned"], stdin: null, json: false, full: false, maxOutput: null }, stop.signal);
+      setTimeout(() => stop.abort(), 20);
+      expect((await first).code).toBe("interrupted");
+      const next = await daemon.run({ argv: ["next"], stdin: null, json: false, full: false, maxOutput: null });
+      expect(next.out).toBe("ok:next:2\n");
+      expect(connections).toBe(2);
+    } finally {
+      daemon.close();
+      await closeServer(server, sockets);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a request left on a retired socket still sends its cancel when aborted", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ardia-p1-retired-"));
+    const sockPath = path.join(dir, "d.sock");
+    let connections = 0;
+    const sockets = new Set<net.Socket>();
+    let cancelled: (id: number) => void = () => {};
+    const cancelSeen = new Promise<number>((resolve) => {
+      cancelled = resolve;
+    });
+    let waitId = -1;
+    const server = net.createServer((conn) => {
+      const connNo = ++connections;
+      sockets.add(conn);
+      conn.on("close", () => sockets.delete(conn));
+      conn.on("error", () => {});
+      let buf = "";
+      conn.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+          const req = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+          buf = buf.slice(nl + 1);
+          if (typeof req["cancel"] === "number") {
+            cancelled(req["cancel"]);
+            continue;
+          }
+          const argv = req["argv"] as string[];
+          const reqId = req["req_id"] as number;
+          if (argv[0] === "wait") {
+            waitId = reqId;
+            continue;
+          }
+          if (argv[0] === "late" && connNo === 1) {
+            conn.write(`${JSON.stringify({ exit: 1, out: "", err: "closing\n", code: "session_closing", req_id: reqId })}\n`);
+            continue;
+          }
+          conn.write(`${JSON.stringify({ exit: 0, out: `ok:${argv[0]}:${connNo}\n`, err: "", req_id: reqId })}\n`);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const daemon = new SessionDaemon(new Found(), sockPath);
+    try {
+      expect((await daemon.run({ argv: ["probe"], stdin: null, json: false, full: false, maxOutput: null })).out).toBe("ok:probe:1\n");
+      const stop = new AbortController();
+      const waiting = daemon.run({ argv: ["wait"], stdin: null, json: false, full: false, maxOutput: null }, stop.signal);
+      expect((await daemon.run({ argv: ["late"], stdin: null, json: false, full: false, maxOutput: null })).out).toBe("ok:late:2\n");
+      stop.abort();
+      expect((await waiting).code).toBe("interrupted");
+      const seen = await Promise.race([cancelSeen, new Promise<number>((resolve) => setTimeout(() => resolve(-2), 1000))]);
+      expect(seen).toBe(waitId);
+      expect(waitId).toBeGreaterThan(0);
+    } finally {
+      daemon.close();
+      await closeServer(server, sockets);
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

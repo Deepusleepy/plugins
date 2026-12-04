@@ -9,7 +9,7 @@ import { click, hover, mouseClickAt, type Position, tap, TOUCH_OFF } from "../ac
 import { drag, listAfter, listBefore } from "../act/drag.ts";
 import { uploadFiles } from "../act/upload.ts";
 import { hoverResult, markOverlays, revealedAfter } from "../act/reveal.ts";
-import { choose, comboKind, fieldFacts, fieldFactsWithIdent, type Filled, fill, fillBatchField, plain, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
+import { choose, comboKind, fieldFacts, fieldFactsWithIdent, type Filled, fill, fillBatchField, plain, type TargetGuard, select, settledSuggestions, SUGGESTION_HINT_WAIT, setChecked, type Item, typeText, uniqueMatch, unwatchSuggestions, watchSuggestions } from "../act/fields.ts";
 import { asRecord, expectInput, mouseButton, overFrame, textInserted } from "../act/common.ts";
 import { scroll, SCROLL_DEFAULT } from "../act/scroll.ts";
 import { type Readback, readbackNote, secretField } from "../act/readback.ts";
@@ -354,10 +354,9 @@ function fieldIdentOf(facts: Record<string, unknown>): FieldIdent {
   };
 }
 
-function sameFieldIdentity(
-  prev: { tag: string; type: string; ident: FieldIdent },
-  facts: Record<string, unknown>,
-): boolean {
+type FieldIdentity = { tag: string; type: string; ident: FieldIdent };
+
+function sameFieldIdentity(prev: FieldIdentity, facts: Record<string, unknown>): boolean {
   const tag = String(facts["tag"] ?? "");
   const type = String(facts["type"] ?? "");
   if (tag !== prev.tag || type !== prev.type) return false;
@@ -371,22 +370,34 @@ function sameFieldIdentity(
   return stableId || stableName;
 }
 
+function fieldIdentityOf(facts: Record<string, unknown>): FieldIdentity {
+  return { tag: String(facts["tag"] ?? ""), type: String(facts["type"] ?? ""), ident: fieldIdentOf(facts) };
+}
+
+function sameFieldGuard(selector: string, expected: FieldIdentity, followsOverlay: boolean): TargetGuard {
+  return {
+    followsOverlay,
+    assert: (candidate) => {
+      if (!sameFieldIdentity(expected, candidate)) {
+        throw new BrowseError(`${selector} was replaced by a different field, so nothing more was typed into it`, null, "element_replaced");
+      }
+    },
+  };
+}
+
 export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string][], onMutate?: () => void): Promise<Result> {
   if (entries.length === 0) return new Result({ filled: 0 });
   ctx.state.leftOffscreen = null;
   const page = await ctx.state.page();
   const humanize = ctx.humanize;
   let completed = 0;
-  type TrackedFill = {
+  type TrackedFill = FieldIdentity & {
     selector: string;
     text: string;
     page: Page;
     element: Element;
     loader: string | null;
     stepIndex: number;
-    tag: string;
-    type: string;
-    ident: FieldIdent;
     secret: boolean;
   };
   const trackedByBackend = new Map<string, TrackedFill>();
@@ -417,28 +428,20 @@ export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string]
         const item = detached[index]!;
         if (item.page.loader(item.element.frame) !== item.loader) continue;
         try {
-          const [resolvedPage, nextEl] = await ctx.state.locate(item.selector, item.page, 0);
+          const [resolvedPage, nextEl] = await located(ctx, item.selector, 0);
           if (resolvedPage.targetId !== item.page.targetId || resolvedPage.loader(nextEl.frame) !== item.loader) continue;
           if (nextEl.backendId === item.element.backendId) continue;
           const nextKey = `${resolvedPage.targetId}\0${nextEl.frame}\0${nextEl.backendId}`;
           if ((lastWriteStep.get(nextKey) ?? -1) > item.stepIndex) continue;
           const facts = await fieldFactsWithIdent(resolvedPage, nextEl);
           if (facts["kind"] === "typeahead" || facts["tag"] === "select") continue;
-          const checkIdentity = (candidate: Record<string, unknown>): void => {
-            if (!sameFieldIdentity(item, candidate)) {
-              throw new BrowseError(
-                `${item.selector} was replaced by a different field, so repair stopped`,
-                null,
-                "element_replaced",
-              );
-            }
-          };
-          checkIdentity(facts);
+          const sameField = sameFieldGuard(item.selector, item, false);
+          sameField.assert(facts);
           if (typeof facts["value"] === "string" && facts["value"].length > 0) continue;
           const watch = activeWatch.get(resolvedPage);
           const navBefore = resolvedPage.navigations;
           onMutate?.();
-          await fill(resolvedPage, nextEl, item.text, humanize, null, facts, item.secret, checkIdentity);
+          await fill(resolvedPage, nextEl, item.text, humanize, null, facts, item.secret, sameField);
           lastWriteStep.set(nextKey, entries.length + index);
           repaired = true;
           flag("fill_form_repaired", true);
@@ -479,35 +482,36 @@ export async function fillFormBatch(ctx: Ctx, entries: readonly [string, string]
             if (index === entries.length - 1 && !typeahead && facts["filter"] !== false) {
               await raceDialog(resolvedPage, () => watchReaction(ctx.state, resolvedPage, [element, null]), "fill", false);
             }
+            const identity = fieldIdentityOf(facts);
+            const sameField = sameFieldGuard(selector, identity, true);
             let retargeted = false;
             if (typeahead && text) {
               await watchSuggestions(resolvedPage, element);
               try {
                 onMutate?.();
-                [retargeted] = await fill(resolvedPage, element, text, humanize, null, facts);
+                [retargeted] = await fill(resolvedPage, element, text, humanize, null, facts, false, sameField);
                 await settledSuggestions(resolvedPage, element, SUGGESTION_HINT_WAIT);
               } finally {
                 await unwatchSuggestions(resolvedPage, element);
               }
             } else {
               onMutate?.();
-              retargeted = await fillBatchField(resolvedPage, element, text, humanize, facts);
+              retargeted = await fillBatchField(resolvedPage, element, text, humanize, facts, sameField);
             }
             const backendKey = `${resolvedPage.targetId}\0${element.frame}\0${element.backendId}`;
             lastWriteStep.set(backendKey, index);
-            if (text === "" || retargeted || typeahead || facts["tag"] === "select") {
-              trackedByBackend.delete(backendKey);
-            } else {
+            for (const [key, prior] of trackedByBackend) {
+              if (key === backendKey || prior.selector === selector || sameFieldIdentity(prior, facts)) trackedByBackend.delete(key);
+            }
+            if (text !== "" && !retargeted && !typeahead && facts["tag"] !== "select") {
               trackedByBackend.set(backendKey, {
+                ...identity,
                 selector,
                 text,
                 page: resolvedPage,
                 element,
                 loader: resolvedPage.loader(element.frame),
                 stepIndex: index,
-                tag: String(facts["tag"] ?? ""),
-                type: String(facts["type"] ?? ""),
-                ident: fieldIdentOf(facts),
                 secret: secretField(facts),
               });
             }

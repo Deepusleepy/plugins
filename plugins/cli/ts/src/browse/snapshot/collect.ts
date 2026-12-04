@@ -833,6 +833,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       node.ref = state.refForNode(page, node.frame as string, node.backend);
     }
   }
+  const maskedSecretVer = secretVersion(state);
   maskSecretValues(state, page, nodes);
   if (mainTitle !== undefined) collectedTitles.set(nodes, mainTitle);
   let info: Collected | null = null;
@@ -889,6 +890,7 @@ async function collectInto(state: State, page: Page, selector: string | null, cu
       }
     }
   }
+  if (secretVersion(state) !== maskedSecretVer) maskSecretValues(state, page, nodes);
   return nodes;
 }
 
