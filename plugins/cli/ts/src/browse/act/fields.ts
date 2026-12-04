@@ -24,7 +24,7 @@ import { nativeText } from "../state/tabtools.ts";
 import { monotonic } from "../state/wait.ts";
 import { asRecord, expectInput, poll, POLL, pollTimes, textInserted } from "./common.ts";
 import { checkedFrom, CHECK_STATE, HOLDS_FOCUS, matchOptions, OPTION_ROWS, type OptionRow, OVERLAY_INPUT, splitFinal } from "./choices.ts";
-import { latchSecret, type Readback, readBack, secretField } from "./readback.ts";
+import { heldPastTyped, latchSecret, type Readback, readField, secretField, settleReadback } from "./readback.ts";
 import { click, scrollIntoView, targetPoint, waitEnabled } from "./pointer.ts";
 import { masked } from "../state/secrets.ts";
 
@@ -149,6 +149,78 @@ async function overlayAfterOpening(page: Page, element: Element, humanize: boole
   return poll(() => overlayInput(page, element), OVERLAY_WAIT);
 }
 
+const PREPARE_AUTOFILL_TRIM = `(el, expected) => {
+  if (!el || !el.isConnected) return "none";
+  const tag = el.tagName.toLowerCase();
+  if ((tag !== "input" && tag !== "textarea") || typeof el.value !== "string") return "none";
+  const val = el.value;
+  if (val.length <= expected.length || val.slice(0, expected.length).toLowerCase() !== expected.toLowerCase()) return "none";
+  const exact = val.startsWith(expected);
+  const selected = el.selectionStart === expected.length && el.selectionEnd === val.length;
+  if (selected) return exact ? "backspace" : "set";
+  const matches = (selector) => {
+    try {
+      return typeof el.matches === "function" && el.matches(selector);
+    } catch {
+      return false;
+    }
+  };
+  if (!matches(":autofill") && !matches(":-webkit-autofill")) return "none";
+  if (exact && typeof el.setSelectionRange === "function") {
+    try {
+      el.setSelectionRange(expected.length, val.length);
+      if (el.selectionStart === expected.length && el.selectionEnd === val.length) return "backspace";
+    } catch {}
+  }
+  return "set";
+}`;
+
+const TRIM_TO_EXPECTED = `(el, expected) => {
+  if (!el || !el.isConnected) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag !== "input" && tag !== "textarea") return false;
+  if (typeof el.value !== "string" || el.value === expected) return true;
+  if (el.value.length <= expected.length || el.value.slice(0, expected.length).toLowerCase() !== expected.toLowerCase()) return false;
+  const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  if (setter) setter.call(el, expected);
+  else el.value = expected;
+  if (typeof el.setSelectionRange === "function") {
+    try {
+      el.setSelectionRange(expected.length, expected.length);
+    } catch {}
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+  return el.value === expected;
+}`;
+
+export async function trimAutofillSuffix(page: Page, element: Element, expected: string): Promise<boolean> {
+  let action: unknown;
+  try {
+    action = await page.call(PREPARE_AUTOFILL_TRIM, [element, expected], { frame: element.frame });
+  } catch (error) {
+    if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return false;
+    throw error;
+  }
+  if (action === "none" || typeof action !== "string") return false;
+  if (action === "backspace") {
+    const input = inputOf(page);
+    await input.gesture("fill", async () => {
+      await refuseMovedFocus(page, element, expected);
+      await input.pressCombo("Backspace", false, false, false);
+    });
+  }
+  try {
+    const trimmed = Boolean(await page.call(TRIM_TO_EXPECTED, [element, expected], { frame: element.frame }));
+    if (trimmed) flag("fill_trimmed_autofill", true);
+    return trimmed;
+  } catch (error) {
+    if (error instanceof BrowseError && !(error instanceof ConnectionLost)) return false;
+    throw error;
+  }
+}
+
 export async function fill(page: Page, given: Element, text: string, humanize: boolean, guard: Guard = null, known: Record<string, unknown> | null = null): Promise<Filled> {
   let element = given;
   let facts = known ?? (await info(page, element));
@@ -191,7 +263,10 @@ export async function fill(page: Page, given: Element, text: string, humanize: b
   await clearField(page, element, humanize);
   if (text && insertsAtOnce(facts, humanize, guard)) await insertThenFinalKey(page, element, text);
   else if (text) await typeInto(page, element, text, humanize, guard);
-  return [retargeted, null, text ? await readBack(page, element, text, secret) : null];
+  if (!text) return [retargeted, null, null];
+  let read = await readField(page, element, secret);
+  if (!secret && heldPastTyped(read, text) && (await trimAutofillSuffix(page, element, text))) read = await readField(page, element, secret);
+  return [retargeted, null, settleReadback(read, text)];
 }
 
 export function insertsAtOnce(facts: Record<string, unknown>, humanize: boolean, guard: Guard): boolean {
