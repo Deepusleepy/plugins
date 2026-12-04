@@ -224,8 +224,8 @@ describe("screenshot, pdf, diff, highlight", () => {
   });
 
   test("screenshot with no path goes to the screenshot folder, full page clips to the content size", async () => {
-    const { browser, ctx } = rig((method) => {
-      if (method === "Page.captureScreenshot") return { data: Buffer.from(red).toString("base64") };
+    const { browser, ctx } = rig((method, params) => {
+      if (method === "Page.captureScreenshot") return { data: Buffer.from(params["format"] === "jpeg" ? [0xff, 0xd8, 0xff, 0xe0] : red).toString("base64") };
       if (method === "Page.getLayoutMetrics") return { cssContentSize: { width: 800, height: 2400 }, cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
       return undefined;
     }, { env: { AGENT_BROWSER_SCREENSHOT_FORMAT: "JPG", AGENT_BROWSER_SCREENSHOT_QUALITY: "40" } });

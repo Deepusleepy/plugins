@@ -18,14 +18,14 @@ import { Refs } from "../state/refs.ts";
 import { activeTarget, type Listener, type State } from "../state/state.ts";
 import { monotonic } from "../state/wait.ts";
 import { tokenHex } from "../tokens.ts";
-import { backendsOf } from "../snapshot/collect.ts";
+import { backendsOf, linkUrls } from "../snapshot/collect.ts";
 import { capture, readableType, type WatchLike } from "../flows/flowlog.ts";
 import { hint } from "../flows/flows.ts";
 import { noteHeader } from "../../notes-files.ts";
 import { pageSite } from "../../notes.ts";
 import { background, knownCollector } from "./background.ts";
 import { cleanUrl } from "./urls.ts";
-import { diff, foldSameOriginChrome, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
+import { chromeLinks, diff, foldsArrivalChrome, foldSameOriginChrome, freshRows, moved, NAVIGATED_TEXT, OPENED_TEXT, type Report, type TextBlock, type View, type Write } from "./report.ts";
 import { addsText, asData, openedAnchors, renderReport } from "./text.ts";
 import { markShown, remember, view, viewFrame } from "./views.ts";
 
@@ -757,6 +757,7 @@ export async function arrival(ctx: Ctx, page: Page, cameFrom: string, priorView:
     await page.refreshFrames();
     nodes = await collect(state, page);
     adoptRefs(state, page, nodes);
+    await readChromeDestinations(page, nodes);
     after = await remember(state, page, nodes);
   } catch (error) {
     if (error instanceof ConnectionLost || !(error instanceof BrowseError)) throw error;
@@ -768,7 +769,7 @@ export async function arrival(ctx: Ctx, page: Page, cameFrom: string, priorView:
     batch.current = { page, view: after, frame, loader: page.loader(frame), navigations: page.navigations };
   }
   const report = diff(null, after);
-  if (priorView !== null && priorView.loader !== after.loader && priorView.url !== after.url) {
+  if (foldsArrivalChrome(priorView, after.url, after.loader)) {
     const { chromePrefix, chromeSuffix } = foldSameOriginChrome(priorView, report.added, after.url);
     if (chromePrefix > 0) report.chromePrefix = chromePrefix;
     if (chromeSuffix > 0) report.chromeSuffix = chromeSuffix;
@@ -778,6 +779,19 @@ export async function arrival(ctx: Ctx, page: Page, cameFrom: string, priorView:
   await addText(ctx, page, nodes, report, null);
   flag("open_report", true);
   return report;
+}
+
+async function readChromeDestinations(page: Page, nodes: readonly Node[]): Promise<void> {
+  const byFrame = new Map<string, Node[]>();
+  for (const link of chromeLinks(nodes)) {
+    const axUrl = link.props.get("url");
+    if (typeof axUrl === "string" && axUrl) {
+      link.url = axUrl;
+      continue;
+    }
+    byFrame.set(link.frame as string, [...(byFrame.get(link.frame as string) ?? []), link]);
+  }
+  for (const [frame, links] of byFrame) await linkUrls(page, links, frame);
 }
 
 function arrivalNotes(state: State, before: View | null, after: View): string | null {

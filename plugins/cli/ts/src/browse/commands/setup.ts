@@ -11,35 +11,10 @@ import type { Ctx } from "./ctx.ts";
 import { startConsole } from "../capture/console.ts";
 import { addInitScript } from "./pagejs.ts";
 
-export const LEAN_BLOCKED_EXTENSIONS: readonly string[] = [
-  "png",
-  "jpg",
-  "jpeg",
-  "webp",
-  "avif",
-  "gif",
-  "ico",
-  "woff",
-  "woff2",
-  "ttf",
-  "otf",
-  "mp4",
-  "webm",
-  "m4v",
-  "mov",
-  "mp3",
-  "m4a",
-  "ogg",
-  "wav",
-];
-export const LEAN_BLOCKED_PATTERNS: readonly { urlPattern: string; block: true }[] = LEAN_BLOCKED_EXTENSIONS.flatMap((ext) => [
-  { urlPattern: `http{s}?://*:*/*.${ext}`, block: true as const },
-  { urlPattern: `http{s}?://*:*/*.${ext.toUpperCase()}`, block: true as const },
-]);
 export const INSTANT_MOTION_RATE = 1000;
 
 export function syncLeanLease(state: State): void {
-  const active = [...state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode") || other.overrides.has("Network.setBlockedURLs"));
+  const active = [...state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode"));
   if (active) state.leases.add("lean");
   else state.leases.delete("lean");
 }
@@ -57,7 +32,10 @@ export function effectiveMediaFeatures(page: Page, instantMotion: boolean): Reco
   return base;
 }
 
-export type LeanModeResult = { mode: "engine" | "network"; active: boolean };
+export type LeanModeResult = { mode: "engine" | "unsupported"; active: boolean };
+
+export const LEAN_UNSUPPORTED =
+  "this browser has no engine filter for lean mode, and blocking image, font and media URLs by name would also block the page's own fetches, so nothing is blocked";
 
 export async function setLeanMode(state: State, page: Page, enabled: boolean): Promise<LeanModeResult> {
   const sock = controlSocket(state);
@@ -67,97 +45,138 @@ export async function setLeanMode(state: State, page: Page, enabled: boolean): P
       const active = typeof reply["enabled"] === "boolean" ? reply["enabled"] : enabled;
       if (enabled) {
         page.overrides.set("Ardia.setLeanMode", { enabled: true });
-        if (page.overrides.has("Network.setBlockedURLs")) {
-          await page.enableNetwork();
-          await page.send("Network.setBlockedURLs", { urlPatterns: [] });
-          page.overrides.delete("Network.setBlockedURLs");
-        }
         flag("lean_mode", true);
-      } else {
-        page.overrides.delete("Ardia.setLeanMode");
-        if (page.overrides.has("Network.setBlockedURLs")) {
-          await page.enableNetwork();
-          await page.send("Network.setBlockedURLs", { urlPatterns: [] });
-          page.overrides.delete("Network.setBlockedURLs");
-        }
-      }
+      } else page.overrides.delete("Ardia.setLeanMode");
       syncLeanLease(state);
       return { mode: "engine", active };
     } catch (error) {
       if (!(error instanceof CdpError) || error.cdpCode !== -32601) throw error;
     }
   }
-  if (enabled) {
-    await page.enableNetwork();
-    const params = { urlPatterns: LEAN_BLOCKED_PATTERNS.map((item) => ({ ...item })) };
-    await page.send("Network.setBlockedURLs", params);
-    page.overrides.set("Network.setBlockedURLs", params);
-    page.overrides.delete("Ardia.setLeanMode");
-    flag("lean_mode", true);
-  } else {
-    if (page.overrides.has("Network.setBlockedURLs")) {
-      await page.enableNetwork();
-      await page.send("Network.setBlockedURLs", { urlPatterns: [] });
-      page.overrides.delete("Network.setBlockedURLs");
-    }
-    page.overrides.delete("Ardia.setLeanMode");
-  }
+  page.overrides.delete("Ardia.setLeanMode");
   syncLeanLease(state);
-  return { mode: "network", active: enabled };
+  return { mode: "unsupported", active: false };
 }
 
-export async function setInstantMotion(state: State, page: Page, enabled: boolean): Promise<void> {
+export type MotionResult = { active: boolean };
+
+const motionQueues = new Map<string, Promise<unknown>>();
+const MOTION_RATE_TRIES = 3;
+
+function inMotionOrder<T>(target: string, work: () => Promise<T>): Promise<T> {
+  const queued = (motionQueues.get(target) ?? Promise.resolve()).then(work, work);
+  const settled = queued.then(
+    () => {},
+    () => {},
+  );
+  motionQueues.set(target, settled);
+  void settled.then(() => {
+    if (motionQueues.get(target) === settled) motionQueues.delete(target);
+  });
+  return queued;
+}
+
+function wantedRate(state: State, page: Page): number {
+  return page.overrides.has("Animation.setPlaybackRate") || state.registry.motionClaim(page.targetId, "peek") > 0 ? INSTANT_MOTION_RATE : 1;
+}
+
+async function applyMotionRate(state: State, page: Page): Promise<void> {
+  for (let tries = 0; tries < MOTION_RATE_TRIES; tries += 1) {
+    const rate = wantedRate(state, page);
+    await page.send("Animation.setPlaybackRate", { playbackRate: rate });
+    if (wantedRate(state, page) === rate) return;
+  }
+}
+
+export function setInstantMotion(state: State, page: Page, enabled: boolean): Promise<MotionResult> {
+  return inMotionOrder(page.targetId, () => (enabled ? holdInstantMotion(state, page) : releaseInstantMotion(state, page)));
+}
+
+async function holdInstantMotion(state: State, page: Page): Promise<MotionResult> {
   const wasInstant = page.overrides.has("Animation.setPlaybackRate");
-  if (enabled) {
-    await page.send("Animation.enable");
-    const params = { playbackRate: INSTANT_MOTION_RATE };
-    await page.send("Animation.setPlaybackRate", params);
-    const features = effectiveMediaFeatures(page, true) as Record<string, string>[];
+  const params = { playbackRate: INSTANT_MOTION_RATE };
+  const letGo = (): void => {
+    if (wasInstant) return;
+    page.overrides.delete("Animation.setPlaybackRate");
+    state.registry.motionClaim(page.targetId, "release");
+  };
+  await page.send("Animation.enable");
+  page.overrides.set("Animation.setPlaybackRate", params);
+  state.registry.motionClaim(page.targetId, "hold");
+  try {
+    await applyMotionRate(state, page);
+  } catch (error) {
+    letGo();
+    syncMotionLease(state);
+    throw error;
+  }
+  const features = effectiveMediaFeatures(page, true) as Record<string, string>[];
+  try {
+    await page.send("Emulation.setEmulatedMedia", { features });
+  } catch (error) {
+    letGo();
     try {
-      await page.send("Emulation.setEmulatedMedia", { features });
+      await shield(() => applyMotionRate(state, page));
+    } catch {
+      page.overrides.set("Animation.setPlaybackRate", params);
+    }
+    syncMotionLease(state);
+    throw error;
+  }
+  page.overrides.set("Emulation.setEmulatedMedia", { features });
+  syncMotionLease(state);
+  flag("instant_motion", true);
+  return { active: true };
+}
+
+async function releaseInstantMotion(state: State, page: Page): Promise<MotionResult> {
+  const wasInstant = page.overrides.has("Animation.setPlaybackRate");
+  const others = state.registry.motionClaim(page.targetId, "release");
+  page.overrides.delete("Animation.setPlaybackRate");
+  if (others > 0) {
+    saveUserMedia(page, effectiveMediaFeatures(page, false));
+    syncMotionLease(state);
+    return { active: true };
+  }
+  const restore = (): void => {
+    if (!wasInstant) return;
+    page.overrides.set("Animation.setPlaybackRate", { playbackRate: INSTANT_MOTION_RATE });
+    state.registry.motionClaim(page.targetId, "hold");
+  };
+  try {
+    await page.send("Animation.enable");
+    await applyMotionRate(state, page);
+  } catch (error) {
+    restore();
+    syncMotionLease(state);
+    throw error;
+  }
+  const restored = effectiveMediaFeatures(page, false);
+  if (page.overrides.has("Emulation.setEmulatedMedia") || restored !== null) {
+    try {
+      await page.send("Emulation.setEmulatedMedia", { features: restored ?? [] });
     } catch (error) {
-      let rolledBack = false;
-      try {
-        await shield(() => page.send("Animation.setPlaybackRate", { playbackRate: wasInstant ? INSTANT_MOTION_RATE : 1 }));
-        rolledBack = true;
-      } catch {}
-      if (!rolledBack) {
-        page.overrides.set("Animation.setPlaybackRate", params);
-        syncMotionLease(state);
+      if (wasInstant) {
+        restore();
+        try {
+          await shield(() => applyMotionRate(state, page));
+        } catch {
+          page.overrides.delete("Animation.setPlaybackRate");
+          state.registry.motionClaim(page.targetId, "release");
+        }
       }
+      syncMotionLease(state);
       throw error;
     }
-    page.overrides.set("Animation.setPlaybackRate", params);
-    page.overrides.set("Emulation.setEmulatedMedia", { features });
-    syncMotionLease(state);
-    flag("instant_motion", true);
-  } else {
-    await page.send("Animation.enable");
-    await page.send("Animation.setPlaybackRate", { playbackRate: 1 });
-    const restored = effectiveMediaFeatures(page, false);
-    if (page.overrides.has("Emulation.setEmulatedMedia") || restored !== null) {
-      try {
-        await page.send("Emulation.setEmulatedMedia", { features: restored ?? [] });
-      } catch (error) {
-        if (wasInstant) {
-          let rolledBack = false;
-          try {
-            await shield(() => page.send("Animation.setPlaybackRate", { playbackRate: INSTANT_MOTION_RATE }));
-            rolledBack = true;
-          } catch {}
-          if (!rolledBack) {
-            page.overrides.delete("Animation.setPlaybackRate");
-            syncMotionLease(state);
-          }
-        }
-        throw error;
-      }
-    }
-    page.overrides.delete("Animation.setPlaybackRate");
-    if (restored !== null) page.overrides.set("Emulation.setEmulatedMedia", { features: restored });
-    else page.overrides.delete("Emulation.setEmulatedMedia");
-    syncMotionLease(state);
   }
+  saveUserMedia(page, restored);
+  syncMotionLease(state);
+  return { active: wantedRate(state, page) === INSTANT_MOTION_RATE };
+}
+
+function saveUserMedia(page: Page, features: Record<string, string>[] | null): void {
+  if (features !== null) page.overrides.set("Emulation.setEmulatedMedia", { features });
+  else page.overrides.delete("Emulation.setEmulatedMedia");
 }
 
 export type ConsoleStarter = (ctx: Ctx, page: Page) => Promise<void>;
@@ -242,6 +261,26 @@ export function takeOpenOptions(ctx: Ctx, options: Record<string, unknown>): voi
   if (options["capture_console"]) ctx.options["capture_console"] = true;
   if (options["lean"]) ctx.options["lean"] = true;
   if (options["instant_motion"]) ctx.options["instant_motion"] = true;
+}
+
+export type PageModes = { lean: boolean; motion: boolean };
+
+export function pageModes(page: Page): PageModes {
+  const overrides = page.overrides;
+  return { lean: overrides?.has("Ardia.setLeanMode") ?? false, motion: overrides?.has("Animation.setPlaybackRate") ?? false };
+}
+
+export async function withOpenModes<T>(ctx: Ctx, page: Page, work: () => Promise<T>, before: PageModes = pageModes(page)): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    await shield(async () => {
+      const after = pageModes(page);
+      if (after.motion && !before.motion) await setInstantMotion(ctx.state, page, false).catch(() => ({ active: true }));
+      if (after.lean && !before.lean) await setLeanMode(ctx.state, page, false).catch(() => ({ mode: "unsupported", active: true }));
+    });
+    throw error;
+  }
 }
 
 export async function applyOpenOptions(ctx: Ctx, page: Page): Promise<void> {

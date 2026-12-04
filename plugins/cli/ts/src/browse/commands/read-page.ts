@@ -76,6 +76,7 @@ export async function pageScope(page: Page, frame: string): Promise<string> {
 
 export async function cmdRead(ctx: Ctx, argv: string[]): Promise<Result> {
   const [options, args] = parse(argv, pages.flags(), pages.ALIASES);
+  pages.refuseAutoConflicts(options);
   if (options["data"]) {
     if (args.length || options["links"] !== undefined) throw new Usage("read --data reads this tab's embedded JSON; open the page first, then run `read --data`");
     const page = await ctx.state.page();

@@ -57,6 +57,7 @@ export type Report = {
 
 const CHROME_LANDMARKS = new Set(["banner", "navigation", "contentinfo"]);
 const rowChrome = new WeakMap<Row, boolean>();
+const rowDestination = new WeakMap<Row, string>();
 
 export function markRowChrome(row: Row, inChrome: boolean): Row {
   rowChrome.set(row, inChrome);
@@ -74,6 +75,7 @@ export function entry(level: number, node: Node, chrome?: boolean): Row {
     line: line(node, 0, false).slice(2),
   };
   if (chrome !== undefined) rowChrome.set(row, chrome);
+  if (node.url) rowDestination.set(row, node.url);
   return row;
 }
 
@@ -91,6 +93,22 @@ export function entriesOf(nodes: readonly Node[]): Row[] {
   };
   for (const node of nodes) visit(node, 0, false, false);
   return rows;
+}
+
+export function chromeLinks(nodes: readonly Node[]): Node[] {
+  const links: Node[] = [];
+  const visit = (node: Node, inChrome: boolean) => {
+    if (node.role === "main") return;
+    const chrome = inChrome || CHROME_LANDMARKS.has(node.role);
+    if (chrome && node.ref && node.role === "link" && node.backend !== null) links.push(node);
+    for (const child of node.children) visit(child, chrome);
+  };
+  for (const node of nodes) visit(node, false);
+  return links;
+}
+
+export function foldsArrivalChrome(prior: View | null, url: string, loader: string): prior is View {
+  return prior !== null && prior.loader !== loader && prior.url !== url && sameOrigin(prior.url, url);
 }
 
 export function containerKey(frame: string | null, backend: number): string {
@@ -144,6 +162,8 @@ function sameChromeRow(a: Row, b: Row): boolean {
     a.value === b.value &&
     a.attrs.length === b.attrs.length &&
     a.attrs.every((item, index) => item === b.attrs[index]) &&
+    (a.role !== "link" || rowDestination.has(a)) &&
+    rowDestination.get(a) === rowDestination.get(b) &&
     CHROME_ROLES.has(a.role)
   );
 }

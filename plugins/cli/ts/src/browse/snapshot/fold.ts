@@ -20,30 +20,32 @@ function buildParentMap(roots: readonly Node[] | null): Map<Node, Node | null> |
   return parents;
 }
 
-function splitBlocks(lines: readonly Line[]): Block[] {
-  const blocks: Block[] = [];
-  let index = 0;
-  while (index < lines.length) {
-    const start = index;
-    const level = (lines[start] as Line).level;
+type Span = { start: number; end: number };
+
+function splitSpans(lines: readonly Line[], start: number, end: number): Span[] {
+  const spans: Span[] = [];
+  let index = start;
+  while (index < end) {
+    const first = index;
+    const level = (lines[first] as Line).level;
     index += 1;
-    while (index < lines.length && (lines[index] as Line).level > level) index += 1;
-    blocks.push(lines.slice(start, index));
+    while (index < end && (lines[index] as Line).level > level) index += 1;
+    spans.push({ start: first, end: index });
   }
-  return blocks;
+  return spans;
 }
 
-function shapeKey(block: Block): string | null {
-  if (block.length === 0 || block.length > MAX_FOLD_SUBTREE) return null;
-  const root = block[0] as Line;
+function shapeKey(lines: readonly Line[], span: Span): string | null {
+  if (span.end <= span.start || span.end - span.start > MAX_FOLD_SUBTREE) return null;
+  const root = lines[span.start] as Line;
   if (root.node === null) return null;
   const base = root.level;
   const parts: string[] = [];
-  for (let index = 0; index < block.length; index += 1) {
-    const entry = block[index] as Line;
+  for (let index = span.start; index < span.end; index += 1) {
+    const entry = lines[index] as Line;
     if (entry.node === null) return null;
     const rel = entry.level - base;
-    if (index > 0 && rel <= 0) return null;
+    if (index > span.start && rel <= 0) return null;
     parts.push(`${rel}:${entry.node.role}`);
   }
   return parts.join("|");
@@ -230,48 +232,45 @@ function sameParent(a: Node | null, b: Node | null, parentMap: ReadonlyMap<Node,
   return parentMap.get(a) === parentMap.get(b);
 }
 
-function emitUnfolded(out: Line[], blocks: readonly Block[], start: number, end: number, urls: boolean, parentMap: ReadonlyMap<Node, Node | null> | null): void {
-  for (let pos = start; pos < end; pos += 1) {
-    const block = blocks[pos] as Block;
-    out.push(block[0] as Line);
-    if (block.length > 1) out.push(...foldSequence(block.slice(1), urls, parentMap));
+function emitUnfolded(out: Line[], lines: readonly Line[], spans: readonly Span[], from: number, to: number, urls: boolean, parentMap: ReadonlyMap<Node, Node | null> | null): void {
+  for (let pos = from; pos < to; pos += 1) {
+    const span = spans[pos] as Span;
+    out.push(lines[span.start] as Line);
+    if (span.end - span.start > 1) foldSequence(out, lines, span.start + 1, span.end, urls, parentMap);
   }
 }
 
-function foldSequence(lines: readonly Line[], urls: boolean, parentMap: ReadonlyMap<Node, Node | null> | null): Line[] {
-  if (lines.length === 0) return [];
-  const blocks = splitBlocks(lines);
-  const keys = blocks.map(shapeKey);
-  const out: Line[] = [];
+function foldSequence(out: Line[], lines: readonly Line[], start: number, end: number, urls: boolean, parentMap: ReadonlyMap<Node, Node | null> | null): void {
+  if (end <= start) return;
+  const spans = splitSpans(lines, start, end);
+  const keys = spans.map((span) => shapeKey(lines, span));
   let index = 0;
-  while (index < blocks.length) {
-    const block = blocks[index] as Block;
-    const rootLine = block[0] as Line;
-    const rootLevel = rootLine.level;
+  while (index < spans.length) {
+    const rootLine = lines[(spans[index] as Span).start] as Line;
     const key = keys[index] ?? null;
     if (key !== null) {
-      let end = index + 1;
-      while (end < blocks.length) {
-        const next = blocks[end] as Block;
-        const nextRoot = next[0] as Line;
-        if (nextRoot.level !== rootLevel || keys[end] !== key || !sameParent(rootLine.node, nextRoot.node, parentMap)) break;
-        end += 1;
+      let stop = index + 1;
+      while (stop < spans.length) {
+        const nextRoot = lines[(spans[stop] as Span).start] as Line;
+        if (nextRoot.level !== rootLine.level || keys[stop] !== key || !sameParent(rootLine.node, nextRoot.node, parentMap)) break;
+        stop += 1;
       }
-      if (end - index >= MIN_FOLD_RUN) {
-        const folded = foldRun(blocks.slice(index, end), urls);
-        if (folded !== null) out.push(...folded);
-        else emitUnfolded(out, blocks, index, end, urls, parentMap);
-        index = end;
+      if (stop - index >= MIN_FOLD_RUN) {
+        const folded = foldRun(spans.slice(index, stop).map((span) => lines.slice(span.start, span.end)), urls);
+        if (folded !== null) for (const line of folded) out.push(line);
+        else emitUnfolded(out, lines, spans, index, stop, urls, parentMap);
+        index = stop;
         continue;
       }
     }
-    emitUnfolded(out, blocks, index, index + 1, urls, parentMap);
+    emitUnfolded(out, lines, spans, index, index + 1, urls, parentMap);
     index += 1;
   }
-  return out;
 }
 
 export function foldLines(lines: readonly Line[], urls: boolean, roots: readonly Node[] | null = null): Line[] {
   if (lines.length < MIN_FOLD_RUN) return [...lines];
-  return foldSequence(lines, urls, buildParentMap(roots));
+  const out: Line[] = [];
+  foldSequence(out, lines, 0, lines.length, urls, buildParentMap(roots));
+  return out;
 }

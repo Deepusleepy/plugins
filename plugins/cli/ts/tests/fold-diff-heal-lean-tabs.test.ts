@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
 import { arrival } from "../src/browse/changes/observe.ts";
-import { foldSameOriginChrome, markRowChrome, type View } from "../src/browse/changes/report.ts";
+import { entry, foldSameOriginChrome, markRowChrome, type Row, type View } from "../src/browse/changes/report.ts";
+import { Node } from "../src/browse/snapshot/tree.ts";
 import { renderReport } from "../src/browse/changes/text.ts";
 import { shownOf } from "../src/browse/changes/views.ts";
 import { rebound } from "../src/browse/commands/batch.ts";
@@ -15,9 +19,29 @@ import { begin } from "../src/browse/metrics.ts";
 import { cmdScript } from "../src/browse/script/script.ts";
 import { COMMAND_FLAGS } from "../src/browse/tables.ts";
 import type { Page } from "../src/browse/state/page.ts";
+import { SOCKET_FILE } from "../src/browse/daemon/announce.ts";
 import { cleanup, emit, rig } from "./m3/capture-helpers.ts";
 
-afterEach(cleanup);
+const socketDirs: { dir: string; server: net.Server }[] = [];
+
+afterEach(() => {
+  cleanup();
+  for (const { dir, server } of socketDirs.splice(0)) {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function withControlSocket(state: { endpoint: unknown }): Promise<void> {
+  const dir = fs.mkdtempSync(path.join("/tmp", "acw20-lean-"));
+  const server = net.createServer();
+  const sockPath = path.join(dir, SOCKET_FILE);
+  await new Promise<void>((resolve) => server.listen(sockPath, () => resolve()));
+  fs.chmodSync(sockPath, 0o600);
+  socketDirs.push({ dir, server });
+  Object.defineProperty(state, "dataDir", { value: dir, configurable: true });
+  state.endpoint = { ws: "ws://127.0.0.1:9222/devtools/browser/1", source: "--port 9222", explicit: true, active: null, instance: "127.0.0.1:9222/devtools/browser/1" };
+}
 
 function listAxNodes(count: number, renameIndex = -1, renamedTo = "Updated"): Record<string, unknown>[] {
   const nodes: Record<string, unknown>[] = [
@@ -128,6 +152,12 @@ describe("snapshot -i --fold auto-diff composition", () => {
   });
 });
 
+const LINK_NAMES: Readonly<Record<number, string>> = { 10: "Home", 11: "Products", 12: "Pricing", 13: "Docs", 15: "Privacy", 16: "Terms" };
+
+function chromeLinkRow(ref: string, name: string): Row {
+  return entry(0, new Node("link", name, "", new Map(), null, [], ref, null, `https://shop.example/${name}`), true);
+}
+
 describe("same-origin arrival chrome folding and detached-frame safety", () => {
   function chromeAxNodes(uniqueTitle: string | null, mainButtonsOnly = false): Record<string, unknown>[] {
     if (mainButtonsOnly) {
@@ -166,7 +196,7 @@ describe("same-origin arrival chrome folding and detached-frame safety", () => {
     let mainButtonsOnly = false;
     let currentUrl = "https://shop.example/item-b";
     let currentLoader = "loader-2";
-    const { ctx } = rig((method) => {
+    const { ctx } = rig((method, params) => {
       if (method === "Page.getFrameTree") {
         return {
           frameTree: {
@@ -177,19 +207,24 @@ describe("same-origin arrival chrome folding and detached-frame safety", () => {
       }
       if (method === "Accessibility.getFullAXTree") return { nodes: chromeAxNodes(uniqueTitle, mainButtonsOnly) };
       if (method === "DOM.describeNode") return { node: { nodeName: "DIV" } };
-      if (method === "Runtime.callFunctionOn") return { result: { value: null } };
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${String(params["backendNodeId"])}` } };
+      if (method === "Runtime.callFunctionOn") {
+        const args = (params["arguments"] as { objectId?: string }[] | undefined) ?? [];
+        const name = LINK_NAMES[Number(String(args[0]?.objectId ?? "").replace("obj-", ""))];
+        return { result: { value: String(params["functionDeclaration"]).includes("el.href") && name !== undefined ? `https://shop.example/${name}` : null } };
+      }
       return undefined;
     });
     const page = await ctx.state.page();
 
     const priorEntries = [
-      markRowChrome({ ref: "e1", level: 0, role: "link", name: "Home", value: "", attrs: [], line: 'link "Home" [ref=e1]' }, true),
-      markRowChrome({ ref: "e2", level: 0, role: "link", name: "Products", value: "", attrs: [], line: 'link "Products" [ref=e2]' }, true),
-      markRowChrome({ ref: "e3", level: 0, role: "link", name: "Pricing", value: "", attrs: [], line: 'link "Pricing" [ref=e3]' }, true),
-      markRowChrome({ ref: "e4", level: 0, role: "link", name: "Docs", value: "", attrs: [], line: 'link "Docs" [ref=e4]' }, true),
+      chromeLinkRow("e1", "Home"),
+      chromeLinkRow("e2", "Products"),
+      chromeLinkRow("e3", "Pricing"),
+      chromeLinkRow("e4", "Docs"),
       markRowChrome({ ref: "e5", level: 0, role: "button", name: "Buy Gadget A", value: "", attrs: [], line: 'button "Buy Gadget A" [ref=e5]' }, false),
-      markRowChrome({ ref: "e6", level: 0, role: "link", name: "Privacy", value: "", attrs: [], line: 'link "Privacy" [ref=e6]' }, true),
-      markRowChrome({ ref: "e7", level: 0, role: "link", name: "Terms", value: "", attrs: [], line: 'link "Terms" [ref=e7]' }, true),
+      chromeLinkRow("e6", "Privacy"),
+      chromeLinkRow("e7", "Terms"),
     ];
     const sameOriginPrior: View = { target: page.targetId, loader: "loader-1", url: "https://shop.example/item-a", title: "Item A", entries: priorEntries, containers: new Set() };
     const report = await arrival(ctx, page, sameOriginPrior.url, sameOriginPrior);
@@ -307,6 +342,7 @@ describe("lean and instantMotion on tab new, page.goto, and openTab", () => {
       if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F-lean", url: "about:blank", securityOrigin: "null" }, childFrames: [] } };
       return {};
     });
+    await withControlSocket(ctx.state);
     const origConnect = ctx.state.connect.bind(ctx.state);
     ctx.state.connect = async () => {
       connectCalled = true;
@@ -321,7 +357,7 @@ describe("lean and instantMotion on tab new, page.goto, and openTab", () => {
     expect(ctx.options["lean"]).toBeUndefined();
     expect(ctx.options["instant_motion"]).toBeUndefined();
     const methods = browser.sent.map((entry) => entry.method);
-    expect(methods).toContain("Network.setBlockedURLs");
+    expect(methods).toContain("Ardia.setLeanMode");
     expect(methods).toContain("Animation.setPlaybackRate");
     expect(methods).toContain("Emulation.setEmulatedMedia");
 
@@ -391,6 +427,7 @@ describe("lean and instantMotion on tab new, page.goto, and openTab", () => {
       return {};
     });
 
+    await withControlSocket(ctx.state);
     const gotoArgs: string[][] = [];
     const origDispatch = commandsIndex.dispatch;
     const spy = spyOn(commandsIndex, "dispatch").mockImplementation(async (sub: Ctx, name: string, argv: string[]) => {
@@ -423,7 +460,7 @@ describe("lean and instantMotion on tab new, page.goto, and openTab", () => {
         ["--lean", "--instant-motion", "--", "https://shop.example/a"],
         ["--lean", "--", "--show"],
       ]);
-      const leanCalls = browser.sent.filter((entry) => entry.method === "Network.setBlockedURLs");
+      const leanCalls = browser.sent.filter((entry) => entry.method === "Ardia.setLeanMode");
       const motionCalls = browser.sent.filter((entry) => entry.method === "Animation.setPlaybackRate");
       expect(leanCalls.length).toBe(1);
       expect(motionCalls.length).toBe(1);
@@ -439,7 +476,7 @@ describe("script StaleRef.successor auto-healing and rebound coverage", () => {
     expect(rebound(["click", "Save", "--within=@e1"], "e1", "e9")).toEqual(["click", "Save", "--within=@e9"]);
     expect(rebound(["edit-cell", "@e1", "--within=@e1"], "e1", "e9")).toEqual(["edit-cell", "@e9", "--within=@e1"]);
     expect(rebound(["edit-cell", "@e2", "--within=@e1"], "e1", "e9")).toBeNull();
-    expect(rebound(["click", "--", "@e1"], "e1", "e9")).toBeNull();
+    expect(rebound(["click", "--", "@e1"], "e1", "e9")).toEqual(["click", "--", "@e9"]);
     expect(rebound(["fill", "@e2", "@e1"], "e1", "e9")).toBeNull();
   });
 
@@ -534,12 +571,13 @@ describe("script StaleRef.successor auto-healing and rebound coverage", () => {
       calls.length = 0;
       const beforeAbandoned = abandoned;
       const beforeEnded = flowEnded.length;
-      const sUnrebound = new Ctx(ctx.state, ctx.options, ctx.cwd, ctx.env, 'try { await browse("click", "--", "@e1"); return "ok"; } catch (e) { return e.code; }', "script");
-      const unreboundRes = await cmdScript(sUnrebound, []);
-      expect((unreboundRes.data as Record<string, unknown>)["value"]).toBe("stale_ref");
-      expect(abandoned).toBe(beforeAbandoned);
+      const sAfterDashes = new Ctx(ctx.state, ctx.options, ctx.cwd, ctx.env, 'try { await browse("click", "--", "@e1"); return "ok"; } catch (e) { return e.code; }', "script");
+      const afterDashesRes = await cmdScript(sAfterDashes, []);
+      expect((afterDashesRes.data as Record<string, unknown>)["value"]).toBe("ok");
+      expect(calls).toEqual([["--", "@e1"], ["--", "@e9"]]);
+      expect(abandoned).toBe(beforeAbandoned + 1);
       expect(flowEnded.length).toBe(beforeEnded + 1);
-      expect(flowEnded.at(-1)).toEqual({ ok: false });
+      expect(flowEnded.at(-1)).toEqual({ ok: true });
 
       calls.length = 0;
       mode = "within";

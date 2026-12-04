@@ -462,7 +462,7 @@ export class State extends Refs implements temptabs.TempTabState {
     this.usedAt.delete(targetId);
     const page = this.pages.get(targetId);
     this.pages.delete(targetId);
-    if (![...this.pages.values()].some((other) => other.overrides?.has("Ardia.setLeanMode") || other.overrides?.has("Network.setBlockedURLs"))) {
+    if (![...this.pages.values()].some((other) => other.overrides?.has("Ardia.setLeanMode"))) {
       this.leases.delete("lean");
     }
     if (![...this.pages.values()].some((other) => other.overrides?.has("Animation.setPlaybackRate"))) {

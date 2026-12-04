@@ -320,7 +320,7 @@ describe("target-bound Page handles, multi-tab helpers, fast allTexts and snapsh
       expect(val["fallback"]).toEqual([
         { url: "https://docs.test/a", finalUrl: "https://docs.test/a", ok: true, title: "Doc", content: "abcd", text: "abcd", chars: 6, truncated: true, error: null },
       ]);
-      expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "select" && r["argv"][2] === "opt-b")).toBe(true);
+      expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "select" && r["argv"][2] === "--index" && r["argv"][3] === "1")).toBe(true);
       expect(t3.requests.some((r) => Array.isArray(r["argv"]) && r["argv"][0] === "tab" && r["argv"][1] === "close" && r["argv"][2] === "T9")).toBe(true);
 
       runner.send({ type: "closed", targets: ["T1"] });

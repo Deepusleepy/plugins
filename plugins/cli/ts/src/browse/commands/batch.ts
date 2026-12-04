@@ -246,7 +246,7 @@ const WITHIN_COMMANDS = new Set([
 export const VALUE_FLAGS_TAKEN: ReadonlySet<string> = new Set([
   "--baseline", "--block", "--body", "--button", "--capability", "--categories", "--column", "--commit", "--concurrency", "--condition", "--content", "--content-type", "--count",
   "--credential-provider", "--curl", "--delay", "--depth", "--description", "--domain", "--duration", "--enable", "--eval", "--expires", "--field",
-  "--fields", "--file", "--filter", "--fixture", "--fn", "--format", "--from", "--headers", "--idle", "--init-script", "--item", "--kind", "--label", "--limit",
+  "--fields", "--file", "--filter", "--fixture", "--fn", "--format", "--from", "--headers", "--idle", "--index", "--init-script", "--item", "--kind", "--label", "--limit",
   "--links", "--llms", "--load", "--match", "--max-chars", "--method", "--name", "--nth", "--origin", "--out", "--output", "--param", "--params",
   "--password", "--password-selector", "--patch", "--path", "--payload", "--port", "--position", "--prefix", "--profile", "--property", "--region", "--resource-type", "--role",
   "--save", "--scale", "--scope", "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--site", "--state", "--status", "--step",   "--submit-selector", "--tags", "--target", "--text", "--threshold", "--timeout", "--to", "--trace", "--type", "--url", "--username",
@@ -280,7 +280,10 @@ function fillRebound(command: readonly string[], swapped: (word: string) => stri
   let posCount = 0;
   for (let index = 1; index < command.length; index += 1) {
     const word = command[index] as string;
-    if (word === "--") break;
+    if (word === "--") {
+      if (posCount === 0 && index + 1 < command.length) selector = { index: index + 1, inline: false };
+      break;
+    }
     if (posCount === 1) {
       posCount += 1;
       continue;
@@ -346,7 +349,10 @@ export function rebound(command: readonly string[], stale: string, fresh: string
   const withinFlags: { index: number; inline: boolean }[] = [];
   for (let index = 1; index < command.length; index += 1) {
     const word = command[index] as string;
-    if (word === "--") break;
+    if (word === "--") {
+      for (let rest = index + 1; rest < command.length; rest += 1) positionals.push(rest);
+      break;
+    }
     if (opaqueSlot(name, positionals.map((at) => command[at] as string))) {
       positionals.push(index);
       continue;

@@ -23,7 +23,11 @@ function solidPng(width: number, height: number, rgb: readonly [number, number, 
 describe("fast screenshot pipeline and redundant layout elimination", () => {
   test("capturePng sets optimizeForSpeed for lossy WebP and throwaway PNGs while omitting it for lossless WebP, plain PNG and JPEG", async () => {
     const img = solidPng(4, 4);
-    const { browser, ctx } = rig((method) => (method === "Page.captureScreenshot" ? { data: Buffer.from(img).toString("base64") } : undefined));
+    const webp = Buffer.concat([Buffer.from("RIFF"), Buffer.alloc(4), Buffer.from("WEBPVP8 ")]);
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+    const { browser, ctx } = rig((method, params) =>
+      method === "Page.captureScreenshot" ? { data: Buffer.from(params["format"] === "webp" ? webp : params["format"] === "jpeg" ? jpeg : img).toString("base64") } : undefined,
+    );
     const page = await ctx.state.page();
 
     await capturePng(page, false, null, "png");

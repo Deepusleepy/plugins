@@ -180,7 +180,7 @@ export async function fetchUrl(
   accept = ACCEPT,
   binary: BinaryMode = "refuse",
   guard: HopGuard | null = null,
-  totalDeadline = false,
+  speculative = false,
 ): Promise<Fetched> {
   const parts = urlsplit(url);
   if (parts.scheme !== "http" && parts.scheme !== "https") throw new BrowseError(`read fetches http(s) URLs only, not ${url}`);
@@ -192,7 +192,7 @@ export async function fetchUrl(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let armedOnce = false;
   const arm = () => {
-    if (totalDeadline && armedOnce) return;
+    if (speculative && armedOnce) return;
     armedOnce = true;
     clearTimeout(timer);
     timer = setTimeout(() => controller.abort(new FetchTimeout("timed out")), Math.max(1, timeout * 1000));
@@ -270,11 +270,66 @@ export async function fetchUrl(
     }
     if (binary === "keep" && body.length > MAX_BODY) throw new BrowseError(`${url} sent over ${groupThousands(String(MAX_BODY))} bytes; read --http --out saves responses up to that size`, null, "result_too_large");
     if (binary === "skip" && body.length > MAX_BODY) return [response.status, kind, "", final];
-    const text = decode(body.subarray(0, MAX_BODY), declared ?? "utf-8");
+    if (speculative && body.length > MAX_BODY) throw new BrowseError(`${url} sent over ${groupThousands(String(MAX_BODY))} bytes, more than HTTP reads whole`, null, "http_incomplete");
+    const text = speculative ? speculativeText(url, body, kind, declared) : decode(body.subarray(0, MAX_BODY), declared ?? "utf-8");
+    if (speculative && text.includes("\uFFFD")) throw new BrowseError(`${url} isn't valid text in the charset it declares`, null, "http_incomplete");
     return [response.status, kind, text, final];
   } finally {
     clearTimeout(timer);
     outer?.removeEventListener("abort", stop);
+  }
+}
+
+const META_SNIFF_BYTES = 1024;
+const META_OR_COMMENT = /<!--[\s\S]*?(?:-->|$)|<meta\b([^>]*)>/giu;
+const META_ATTRIBUTE = /([^\s"'=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/gu;
+const CONTENT_CHARSET = /charset\s*=\s*["']?\s*([\w.:-]+)/iu;
+const UTF8_LABEL = /^(?:utf-?8|unicode-1-1-utf-8)$/iu;
+
+function metaAttributes(source: string): Map<string, string> {
+  const attributes = new Map<string, string>();
+  for (const match of source.matchAll(META_ATTRIBUTE)) {
+    const name = (match[1] as string).toLowerCase();
+    if (!attributes.has(name)) attributes.set(name, match[2] ?? match[3] ?? match[4] ?? "");
+  }
+  return attributes;
+}
+
+export function metaCharset(body: Uint8Array): string | null {
+  const head = Buffer.from(body.subarray(0, META_SNIFF_BYTES)).toString("latin1");
+  for (const match of head.matchAll(META_OR_COMMENT)) {
+    if (match[1] === undefined) continue;
+    const attributes = metaAttributes(match[1]);
+    const charset = attributes.get("charset")?.trim();
+    if (charset) return charset;
+    if (attributes.get("http-equiv")?.trim().toLowerCase() !== "content-type") continue;
+    const declared = CONTENT_CHARSET.exec(attributes.get("content") ?? "")?.[1];
+    if (declared) return declared;
+  }
+  return null;
+}
+
+function validUtf8(body: Uint8Array): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function speculativeText(url: string, body: Uint8Array, kind: string, declared: string | null): string {
+  const charset = declared ?? (kind === "text/html" ? metaCharset(body) : null);
+  if (charset === null || UTF8_LABEL.test(charset)) return decode(body, "utf-8");
+  const unicode = UNICODE_CHARSETS.test(charset.toLowerCase().replaceAll(/[-_]/gu, ""));
+  if (!unicode && body.some((byte) => byte > 0x7f) && validUtf8(body)) {
+    throw new BrowseError(`${url} declares ${charset} but its bytes read as UTF-8, so HTTP can't tell how to read it`, null, "http_incomplete");
+  }
+  try {
+    return decode(body, charset);
+  } catch (error) {
+    if (error instanceof BrowseError || !(error instanceof Error)) throw error;
+    throw new BrowseError(`${url} declares a charset HTTP can't decode (${charset})`, null, "http_incomplete");
   }
 }
 

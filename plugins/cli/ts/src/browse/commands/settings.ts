@@ -13,7 +13,7 @@ import { canonical, register } from "./index.ts";
 import { enableCredentials } from "../capture/network.ts";
 import { need, parse } from "./parse.ts";
 import { noteManagedThrottle } from "../changes/throttle.ts";
-import { setInstantMotion, setLeanMode } from "./setup.ts";
+import { LEAN_UNSUPPORTED, setInstantMotion, setLeanMode } from "./setup.ts";
 
 export const OFFSCREEN_TIMEOUT = 10.0;
 export const NEEDS_HIDDEN_TAB =
@@ -197,8 +197,8 @@ export async function cmdSet(ctx: Ctx, argv: string[]): Promise<Result> {
       if (!["on", "off", "true", "false", "1", "0"].includes(raw)) throw new Usage("set lean on|off");
       const enabled = raw === "on" || raw === "true" || raw === "1";
       const { mode, active } = await setLeanMode(ctx.state, page, enabled);
-      const onText = mode === "engine" ? "✓ Lean mode on (images, fonts and media blocked)" : "✓ Lean mode on (image, font and media URLs blocked)";
-      const text = enabled ? onText : active ? "✓ This session's lean lease released (another session still keeps lean mode on)" : "✓ Lean mode off";
+      if (enabled && mode === "unsupported") throw new BrowseError(`Lean mode isn't on: ${LEAN_UNSUPPORTED}; update Ardia for its engine filter`, null, "lean_unsupported");
+      const text = enabled ? "✓ Lean mode on (images, fonts and media blocked)" : active ? "✓ This session's lean lease released (another session still keeps lean mode on)" : "✓ Lean mode off";
       const payload: Record<string, unknown> = { lean: active, mode };
       if (!enabled && active) payload["heldByOtherSession"] = true;
       return new Result(payload, text);
@@ -208,7 +208,10 @@ export async function cmdSet(ctx: Ctx, argv: string[]): Promise<Result> {
       const raw = (args[1] ?? "instant").toLowerCase();
       if (raw !== "instant" && raw !== "normal") throw new Usage("set motion instant|normal");
       const enabled = raw === "instant";
-      await setInstantMotion(ctx.state, page, enabled);
+      const { active } = await setInstantMotion(ctx.state, page, enabled);
+      if (!enabled && active) {
+        return new Result({ motion: "instant", heldByOtherSession: true }, "✓ This session's instant motion released (another session still keeps it on)");
+      }
       return new Result({ motion: enabled ? "instant" : "normal" }, enabled ? "✓ Instant motion on (animations collapsed)" : "✓ Motion restored to normal");
     }
     if (setting === "permission" || setting === "permissions") return await setPermission(ctx, page, args);

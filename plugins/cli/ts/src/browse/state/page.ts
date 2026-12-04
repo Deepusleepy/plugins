@@ -35,7 +35,6 @@ export const SETUP_NAMES: Readonly<Record<string, string>> = {
   "Emulation.setEmulatedMedia": "the emulated media",
   "Network.emulateNetworkConditions": "offline mode",
   "Network.setExtraHTTPHeaders": "the extra headers",
-  "Network.setBlockedURLs": "lean mode",
   "Ardia.setLeanMode": "lean mode",
   "Animation.setPlaybackRate": "instant motion",
 };
@@ -147,7 +146,6 @@ export class Page {
   title = "";
   dragIntercepted: ((data: Json) => void) | null = null;
   fileChooserOpened: ((params: Json, session: string | null) => void) | null = null;
-  fetchGuarded = false;
   crashed = false;
   needsEnable = false;
   dialogAttach = false;
@@ -355,15 +353,14 @@ export class Page {
       const params = this.overrides.get(method) ?? null;
       try {
         if (method === "Animation.setPlaybackRate") await this.send("Animation.enable");
-        else if (method === "Network.setBlockedURLs" && !this.networkOn) await this.enableNetwork();
         await this.send(method, params);
         restored += 1;
       } catch (error) {
         if (!ignorable(error)) throw error;
         lost.push(SETUP_NAMES[method] ?? method);
         this.overrides.delete(method);
-        if (method === "Ardia.setLeanMode" || method === "Network.setBlockedURLs") {
-          if (![...this.state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode") || other.overrides.has("Network.setBlockedURLs"))) {
+        if (method === "Ardia.setLeanMode") {
+          if (![...this.state.pages.values()].some((other) => other.overrides.has("Ardia.setLeanMode"))) {
             this.state.leases.delete("lean");
           }
         } else if (method === "Animation.setPlaybackRate") {

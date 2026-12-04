@@ -12,7 +12,7 @@ import type { State } from "../state/state.ts";
 import { SNAPSHOT_FROM, snapshotBackends, snapshotRefused } from "./domsnapshot.ts";
 import { Prober, pruneHidden } from "./probe.ts";
 import { axReader, maskSensitive } from "./mask.ts";
-import { buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, type Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
+import { ancestryOf, buildTree, clipped, INTERACTIVE, isAxList, MAX_SCOPES, type Node, REF_ROLES, walk, walkInContext } from "./tree.ts";
 
 export const CLICKABLES = `() => {
   if (!globalThis.ardiaBrowseBackends) Object.defineProperty(globalThis, "ardiaBrowseBackends", { value: new WeakMap() });
@@ -387,7 +387,18 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
   const counts = new Map<string, number>();
   const keyOf = (node: Node) => JSON.stringify([node.role, node.name]);
   for (const node of walk(nodes)) if ((node.ref || node.boxless) && node.backend !== null) counts.set(keyOf(node), (counts.get(keyOf(node)) ?? 0) + 1);
+  const ancestries = new Map(wholePage ? placed.map(([node]) => [node, ancestryOf(node)] as const) : []);
   if (wholePage) {
+    const seen = new Map<string, Set<number>>();
+    const note = (frame: string | null, backends: Iterable<number | null>) => {
+      if (frame === null) return;
+      const here = seen.get(frame) ?? new Set<number>();
+      seen.set(frame, here);
+      for (const backend of backends) if (backend !== null) here.add(backend);
+    };
+    for (const node of walk(nodes)) note(node.frame, [node.backend]);
+    for (const [node] of placed) note(node.frame, ancestries.get(node) ?? []);
+    for (const [frame, backends] of seen) state.noteSeen(page, frame, backends);
     for (const node of walk(nodes)) {
       const known = node.boxless && node.backend !== null ? state.knownRef(page, node.frame as string, node.backend) : null;
       if (known !== null) known.unique = counts.get(keyOf(node)) === 1;
@@ -397,15 +408,18 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
     let unique: boolean;
     let context: readonly unknown[];
     let scope: string;
+    let ancestors: readonly number[];
     if (wholePage) {
       unique = counts.get(keyOf(node)) === 1;
       context = here;
       scope = scopes.get(node) ?? "[]";
+      ancestors = ancestries.get(node) ?? [];
     } else {
       const known = state.refs.get(node.ref as string);
       unique = known ? known.unique : false;
       context = known ? known.context : [];
       scope = known?.scope ?? scopes.get(node) ?? "[]";
+      ancestors = known?.ancestors ?? [];
     }
     return {
       id: node.ref as string,
@@ -420,6 +434,7 @@ export function refsOf(state: Refs, page: Page, nodes: readonly Node[], wholePag
       unique,
       context,
       scope,
+      ancestors,
     };
   });
 }

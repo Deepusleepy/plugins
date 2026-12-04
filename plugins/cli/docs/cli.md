@@ -517,7 +517,11 @@ From, City after Country) can follow the one that enables it in the same batch. 
 with `disabled` and says to do what enables it first; a `click` on an element that's only `aria-disabled` goes ahead
 after the wait, since the page gets that click.
 
-`select` on a combobox picks from its suggestions per value: a typeahead or chip input is filled with the value, a
+`select <sel> --index 1` (or `0,2` for several) picks a `<select>`'s options by 0-based position, read from the element
+the command resolved and selected at that exact position, so options that share a value still pick the one asked
+for, and with `--within` the position counts in that container's own `<select>`. It takes positions or values, not
+both; a script's
+`page.select(sel, { index })` passes it through the same way. `select` on a combobox picks from its suggestions per value: a typeahead or chip input is filled with the value, a
 button that opens a listbox is clicked, an input with a `<datalist>` takes the matching entry. Options come only from
 a popup the field owns (`aria-controls`, `aria-owns`, `aria-activedescendant`) or one inside the field's component
 (the nearest ancestor holding a listbox and no other control, where a control is a field, a combobox or a button with

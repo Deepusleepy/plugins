@@ -7,7 +7,7 @@ import { cleanMetrics as cleanAnswerMetrics } from "../src/browse/answer.ts";
 import { Cancelled, withSignal } from "../src/browse/cdp/cancel.ts";
 import { cmdOpen } from "../src/browse/commands/core.ts";
 import { cmdSet } from "../src/browse/commands/settings.ts";
-import { INSTANT_MOTION_RATE, LEAN_BLOCKED_PATTERNS, setInstantMotion, setLeanMode } from "../src/browse/commands/setup.ts";
+import { INSTANT_MOTION_RATE, setInstantMotion, setLeanMode } from "../src/browse/commands/setup.ts";
 import { BrowseError, CdpError, Usage } from "../src/browse/daemon-errors.ts";
 import { SOCKET_FILE } from "../src/browse/daemon/announce.ts";
 import { begin, clean as cleanMetrics } from "../src/browse/metrics.ts";
@@ -28,36 +28,7 @@ function attachControlSocketDir(state: { endpoint: unknown }, dir: string): void
 }
 
 describe("lean mode and instant motion", () => {
-  test("LEAN_BLOCKED_PATTERNS matches media extensions on http/https with ports and never blocks scripts, APIs or query strings", () => {
-    const matchers = LEAN_BLOCKED_PATTERNS.map((item) => new URLPattern(item.urlPattern));
-    const blocked = (url: string) => matchers.some((matcher) => matcher.test(url));
-
-    for (const url of [
-      "https://cdn.example.com/hero.png",
-      "https://cdn.example.com/hero.PNG?w=800#top",
-      "http://127.0.0.1:8080/assets/font.woff2?v=2",
-      "http://127.0.0.1:8080/assets/clip.MP4",
-      "https://example.com/icon.ico",
-      "https://example.com/photo.JPG",
-    ]) {
-      expect(blocked(url)).toBe(true);
-    }
-
-    for (const url of [
-      "https://example.com/static/main.webpack.js",
-      "https://example.com/static/feather.icons.min.js",
-      "https://www.moviefone.com/api/cart.json",
-      "https://shop.gifts.com/app.js",
-      "https://example.com/site.webmanifest",
-      "https://example.com/api/resize?name=avatar.png",
-      "data:image/png;base64,iVBORw0KGgo=",
-      "blob:https://example.com/abc.png",
-    ]) {
-      expect(blocked(url)).toBe(false);
-    }
-  });
-
-  test("setLeanMode uses Ardia.setLeanMode when control socket exists, falls back to URLPatterns, manages lean lease and preserves unrelated blocks", async () => {
+  test("setLeanMode uses Ardia.setLeanMode when control socket exists, never blocks URLs by name without it, and manages the lean lease", async () => {
     const tmpDir = fs.mkdtempSync(path.join("/tmp", "acw20-lean-"));
     const sockPath = path.join(tmpDir, SOCKET_FILE);
     const server = net.createServer();
@@ -80,18 +51,12 @@ describe("lean mode and instant motion", () => {
       expect(calls.some((c) => c.method === "Network.setBlockedURLs")).toBe(false);
 
       const nonArdiaMode = await setLeanMode(ctx.state, page, true);
-      expect(nonArdiaMode).toEqual({ mode: "network", active: true });
-      expect(calls.some((c) => c.method === "Ardia.setLeanMode")).toBe(false);
-      expect(page.overrides.get("Network.setBlockedURLs")).toEqual({ urlPatterns: LEAN_BLOCKED_PATTERNS.map((item) => ({ ...item })) });
-      expect(ctx.state.leases.has("lean")).toBe(true);
-      expect(ctx.state.leases.has("emulation")).toBe(false);
-
-      await cmdSet(ctx, ["viewport", "reset"]);
-      expect(ctx.state.leases.has("lean")).toBe(true);
-
-      await setLeanMode(ctx.state, page, false);
-      expect(page.overrides.has("Network.setBlockedURLs")).toBe(false);
+      expect(nonArdiaMode).toEqual({ mode: "unsupported", active: false });
+      expect(calls.some((c) => c.method === "Ardia.setLeanMode" || c.method === "Network.setBlockedURLs")).toBe(false);
       expect(ctx.state.leases.has("lean")).toBe(false);
+      const refused = await cmdSet(ctx, ["lean", "on"]).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(BrowseError);
+      expect((refused as BrowseError).code).toBe("lean_unsupported");
 
       attachControlSocketDir(ctx.state, tmpDir);
       let recorded: Map<string, number | boolean> = new Map();
@@ -116,9 +81,9 @@ describe("lean mode and instant motion", () => {
 
       unsupportedEngine = true;
       const fallbackMode = await setLeanMode(ctx.state, page, true);
-      expect(fallbackMode).toEqual({ mode: "network", active: true });
-      expect(page.overrides.get("Network.setBlockedURLs")).toEqual({ urlPatterns: LEAN_BLOCKED_PATTERNS.map((item) => ({ ...item })) });
-      expect(ctx.state.leases.has("lean")).toBe(true);
+      expect(fallbackMode).toEqual({ mode: "unsupported", active: false });
+      expect(calls.some((c) => c.method === "Network.setBlockedURLs")).toBe(false);
+      expect(ctx.state.leases.has("lean")).toBe(false);
     } finally {
       cleanup();
       server.close();
@@ -270,14 +235,11 @@ describe("lean mode and instant motion", () => {
     try {
       const page = await ctx.state.page();
       page.overrides.set("Ardia.setLeanMode", { enabled: true });
-      page.overrides.set("Network.setBlockedURLs", { urlPatterns: LEAN_BLOCKED_PATTERNS.map((item) => ({ ...item })) });
       page.overrides.set("Animation.setPlaybackRate", { playbackRate: INSTANT_MOTION_RATE });
       page.needsRestore = true;
       sent.length = 0;
       await page.restoreSetup();
       expect(sent).toContain("Ardia.setLeanMode");
-      expect(sent).toContain("Network.enable");
-      expect(sent).toContain("Network.setBlockedURLs");
       expect(sent).toContain("Animation.enable");
       expect(sent).toContain("Animation.setPlaybackRate");
     } finally {

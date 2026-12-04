@@ -518,6 +518,15 @@ export async function select(page: Page, element: Element, values: string[]): Pr
   return page.call("(el, values) => ardiaBrowse.selectOptions(el, values)", [element, chosen], { frame: element.frame });
 }
 
+const SELECT_AT =
+  "(el, wanted) => { if (!el.multiple && wanted.length > 1) throw new Error('The <select> takes one option, got ' + wanted.length); const options = Array.from(el.options); const picked = wanted.map((at) => options[at]); for (const option of options) option.selected = picked.includes(option); el.dispatchEvent(new Event('input', { bubbles: true, composed: true })); el.dispatchEvent(new Event('change', { bubbles: true })); return picked.map((option) => option.value); }";
+
+export async function selectAt(page: Page, element: Element, indexes: readonly number[]): Promise<unknown> {
+  await waitEnabled(page, element);
+  await page.focusElement(element);
+  return page.call(SELECT_AT, [element, [...indexes]], { frame: element.frame });
+}
+
 export function plain(text: unknown): string {
   return casefold(joinedWords(text === null || text === undefined || text === "" ? "" : String(text)));
 }

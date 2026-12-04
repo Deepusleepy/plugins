@@ -20,7 +20,7 @@ import { register } from "./index.ts";
 import { OPEN_FLAGS, openTarget, refuseOnBorrowed, tracksBorrowedNav } from "./borrowed.ts";
 import { cmdRead } from "./read-page.ts";
 import { type Flags, need, normalizeUrl, type Parsed, parse } from "./parse.ts";
-import { applyOpenOptions, effectiveMediaFeatures, setInstantMotion, setLeanMode, takeOpenOptions } from "./setup.ts";
+import { applyOpenOptions, effectiveMediaFeatures, LEAN_UNSUPPORTED, pageModes, setInstantMotion, setLeanMode, takeOpenOptions, withOpenModes } from "./setup.ts";
 
 const DROPPED_CONNECTION = /ERR_(EMPTY_RESPONSE|CONNECTION_(RESET|CLOSED|REFUSED|TIMED_OUT)|TIMED_OUT|HTTP2_PROTOCOL_ERROR|SSL_PROTOCOL_ERROR|QUIC_PROTOCOL_ERROR)/u;
 const FAILED_HOSTS_KEPT = 50;
@@ -330,8 +330,11 @@ export async function newTab(
     if (state.pinTab) state.pinnedTarget = targetId;
   }
   let page = await state.page(targetId);
-  await applyOpenOptions(ctx, page);
-  if (url) await navigate(ctx, page, normalizeUrl(url));
+  const opening = page;
+  await withOpenModes(ctx, opening, async () => {
+    await applyOpenOptions(ctx, opening);
+    if (url) await navigate(ctx, opening, normalizeUrl(url));
+  });
   if (show) page = await showTab(ctx, page);
   return page;
 }
@@ -362,13 +365,13 @@ export async function leaveOffscreen(ctx: Ctx, page: Page): Promise<Page> {
   if (label) state.labels.delete(label);
   const made: string[] = [];
   const pinned = state.pinnedTarget;
-  const hadLean = page.overrides.has("Ardia.setLeanMode") || page.overrides.has("Network.setBlockedURLs");
+  const hadLean = page.overrides.has("Ardia.setLeanMode");
   const hadInstantMotion = page.overrides.has("Animation.setPlaybackRate");
   const priorUserMedia = page.userMediaFeatures ? page.userMediaFeatures.map((item) => ({ ...item })) : null;
   let fresh: Page;
   try {
     fresh = await newTab(ctx, null, label, false, false, (late) => temptabs.mustClose(state, late, true), (created) => made.push(created));
-    if (hadLean && !fresh.overrides.has("Ardia.setLeanMode") && !fresh.overrides.has("Network.setBlockedURLs")) {
+    if (hadLean && !fresh.overrides.has("Ardia.setLeanMode")) {
       await setLeanMode(state, fresh, true);
     }
     if (priorUserMedia !== null) {
@@ -586,11 +589,13 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
       cameFrom = "about:blank";
       priorView = null;
     }
-    await applyOpenOptions(ctx, page);
   }
   const target = page;
-  if (reporting) await settled(target, () => navigate(ctx, target, url as string));
-  else if (url && !freshTab) await navigate(ctx, page, url);
+  await withOpenModes(ctx, target, async () => {
+    if (!freshTab) await applyOpenOptions(ctx, target);
+    if (reporting) await settled(target, () => navigate(ctx, target, url as string));
+    else if (url && !freshTab) await navigate(ctx, target, url);
+  }, freshTab ? { lean: false, motion: false } : undefined);
   page = await state.reattach(page);
   if (here !== null) {
     state.current = here;
@@ -604,6 +609,10 @@ async function openTab(ctx: Ctx, options: Parsed, args: string[], here: string |
   if (replacedFrom !== null) state.noteOpenReplaced(page, replacedFrom[0], replacedFrom[1], title || page.url);
   const data: Record<string, unknown> = { url: page.url, title, ...(profile ? { profile } : {}) };
   let text = `✓ ${title}\n  ${page.url}${offscreenNote(state)}`;
+  if (ctx.options["lean"] && !pageModes(page).lean) {
+    data["lean"] = false;
+    text += `\n→ --lean is off: ${LEAN_UNSUPPORTED}`;
+  }
   const stillLoading = state.loadNote;
   state.loadNote = null;
   if (stillLoading) {

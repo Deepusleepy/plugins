@@ -8,11 +8,7 @@ import { BrowseError } from "../daemon-errors.ts";
 export type Resolver = (host: string) => Promise<string[]>;
 export type PinnedInit = { headers: Record<string, string>; signal: AbortSignal; ca?: string[] | null };
 export type Pinned = { url: string; address: string };
-export type HopGuard = {
-  check(url: string): Promise<Pinned | null>;
-  request(pinned: Pinned, init: PinnedInit): Promise<Response>;
-  allowsAddress?(url: string, address: string): boolean;
-};
+export type HopGuard = { check(url: string): Promise<Pinned | null>; request(pinned: Pinned, init: PinnedInit): Promise<Response> };
 
 export class UnsafeAddress extends BrowseError {
   constructor(url: string) {
@@ -157,10 +153,5 @@ export function hopGuard(base: string, resolve: Resolver = dnsResolve): HopGuard
       outgoing.on("error", (error: unknown) => reject(error));
       outgoing.end();
     });
-  const allowsAddress = (url: string, address: string): boolean => {
-    if (originOf(url) === null) return false;
-    if (!privateAddress(address)) return true;
-    return originOf(url) === home && homeLocal === true;
-  };
-  return { check, request, allowsAddress };
+  return { check, request };
 }

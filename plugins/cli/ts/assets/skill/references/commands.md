@@ -64,7 +64,7 @@ entry. Generated from that help and the command table by `bun src/skill-gen.ts -
 - **script**: `ardia browse script [file.js | '<code>'] [-e '<code>'] [-f file.js] [--repl] [--close] [--reset] [--timeout 90s] [--out <file>]`
 - **scroll**: `ardia browse scroll [up|down|left|right] [px] [-s <sel>] [--no-humanize]`
 - **scrollintoview** (also scrollinto): `ardia browse scrollintoview <sel> [--humanize]`
-- **select**: `ardia browse select <sel> <value...> [--humanize] [--no-changes]`
+- **select**: `ardia browse select <sel> <value...> [--index n,...] [--humanize] [--no-changes]`
 - **session**: `ardia browse session | info | list | id [--scope cwd|worktree] [--prefix p]`
 - **set**: `ardia browse set viewport <w> <h> [scale] | viewport reset | device <name> | geo <lat> <lng> | offline [on|off] | headers <json>` · `| credentials <user> <pass> | media [dark|light|no-preference] [reduced-motion]` · `| lean on|off | motion instant|normal` · `| permission geolocation|notifications|camera|microphone|clipboard [more …]`
 - **snapshot** (also snap): `ardia browse snapshot [-i] [-c] [-d <n>] [-s <sel>] [-u] [--diff | --diff-new] [--all] [--fold] [--with-screenshot <png>]` · `ardia browse snapshot find <query | /pattern/> [-i] [-s <sel>] [--all]`

@@ -9,10 +9,10 @@ import type { Ctx } from "../commands/ctx.ts";
 import { register } from "../commands/index.ts";
 import { need, parse, SELECTOR_ALIAS, SELECTOR_FLAG } from "../commands/parse.ts";
 import { resolve } from "../commands/shared.ts";
-import { BrowseError, Gated, Usage } from "../daemon-errors.ts";
+import { BrowseError, CdpError, Gated, Usage } from "../daemon-errors.ts";
 import { Result } from "../daemon/render.ts";
 import { flag } from "../metrics.ts";
-import { pyError, pyFloat, pyIntArg } from "../pyerror.ts";
+import { pyError, pyFloat } from "../pyerror.ts";
 import { type Element, type Page, quiet } from "../state/page.ts";
 import { type Json, record } from "../state/records.ts";
 import { captureOf } from "../capture/store.ts";
@@ -72,8 +72,60 @@ export async function capturePng(page: Page, full = false, clip: Clip | null = n
     params["clip"] = clip;
     params["captureBeyondViewport"] = beyond;
   }
-  const result = await page.send("Page.captureScreenshot", params, { timeout: 60 });
-  return Buffer.from(String(result["data"] ?? ""), "base64");
+  let result: Json;
+  try {
+    result = await page.send("Page.captureScreenshot", params, { timeout: 60 });
+  } catch (error) {
+    if (fmt === "webp" && error instanceof CdpError) throw webpRefused(error.message);
+    throw error;
+  }
+  const bytes = Buffer.from(String(result["data"] ?? ""), "base64");
+  const got = imageFormat(bytes);
+  if (got !== fmt) {
+    const what = got === null ? "bytes that aren't an image" : `${got} bytes`;
+    if (fmt === "webp") throw webpRefused(`it sent ${what}`);
+    throw new BrowseError(`The browser sent ${what} for a ${fmt} screenshot, so nothing was saved; take it again`, null, "screenshot_format");
+  }
+  return bytes;
+}
+
+function webpRefused(why: string): BrowseError {
+  return new BrowseError(`This Ardia can't take WebP screenshots (${why}); update Ardia, or save a .png or .jpg`, null, "screenshot_format");
+}
+
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const JPEG_SIGNATURE = [0xff, 0xd8, 0xff];
+const WEBP_HEADER_BYTES = 12;
+
+function startsWith(bytes: Uint8Array, signature: readonly number[], at = 0): boolean {
+  return bytes.length >= at + signature.length && signature.every((byte, index) => bytes[at + index] === byte);
+}
+
+export function imageFormat(bytes: Uint8Array): "png" | "jpeg" | "webp" | null {
+  if (startsWith(bytes, PNG_SIGNATURE)) return "png";
+  if (startsWith(bytes, JPEG_SIGNATURE)) return "jpeg";
+  const latin = Buffer.from(bytes.subarray(0, WEBP_HEADER_BYTES)).toString("latin1");
+  if (bytes.length >= WEBP_HEADER_BYTES && latin.startsWith("RIFF") && latin.slice(8) === "WEBP") return "webp";
+  return null;
+}
+
+const SUFFIX_FORMATS: Readonly<Record<string, string>> = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp" };
+
+export function screenshotFormat(given: string | null, fallback: string, target: string | null): string {
+  const named = given === null ? null : given.toLowerCase() === "jpg" ? "jpeg" : given.toLowerCase();
+  const suffix = target === null ? null : (SUFFIX_FORMATS[path.extname(target).toLowerCase()] ?? null);
+  if (named !== null && suffix !== null && named !== suffix) throw new Usage(`${target} ends in ${path.extname(target as string)}, but --screenshot-format asks for ${named}; give a matching name or format`);
+  const fmt = named ?? suffix ?? (fallback.toLowerCase() === "jpg" ? "jpeg" : fallback.toLowerCase());
+  if (fmt !== "png" && fmt !== "jpeg" && fmt !== "webp") throw new BrowseError("--screenshot-format takes png, jpeg or webp");
+  return fmt;
+}
+
+export function screenshotQuality(given: unknown): number | null {
+  if (!given) return null;
+  const text = String(given);
+  const value = /^\d+$/u.test(text) ? Number(text) : Number.NaN;
+  if (!Number.isInteger(value) || value < 0 || value > 100) throw new Usage(`--screenshot-quality takes a whole number from 0 to 100, not ${text}`);
+  return value;
 }
 
 export function inImage(box: AnnotationRow["box"], region: readonly [number, number, number, number]): boolean {
@@ -208,11 +260,7 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
   }
   const full = Boolean(options["full"] || ctx.options["full"]);
   const annotate = Boolean(options["annotate"] || ctx.options["annotate"]);
-  let fmt = String(ctx.options["screenshot_format"] || ctx.env["AGENT_BROWSER_SCREENSHOT_FORMAT"] || "png").toLowerCase();
-  if (fmt === "jpg") fmt = "jpeg";
-  if (fmt !== "png" && fmt !== "jpeg" && fmt !== "webp") throw new BrowseError("--screenshot-format takes png, jpeg or webp");
-  const qualityGiven = ctx.options["screenshot_quality"] || ctx.env["AGENT_BROWSER_SCREENSHOT_QUALITY"];
-  const quality = qualityGiven ? pyIntArg(String(qualityGiven)) : null;
+  const quality = screenshotQuality(ctx.options["screenshot_quality"] || ctx.env["AGENT_BROWSER_SCREENSHOT_QUALITY"]);
   let selector: string | null = typeof options["selector"] === "string" ? (options["selector"] as string) : null;
   if (selector === "" || selector === "--") throw new Usage("-s/--selector needs a selector");
   if (selector !== null) {
@@ -227,10 +275,18 @@ export async function cmdScreenshot(ctx: Ctx, argv: string[]): Promise<Result> {
     else if (selector === null) selector = arg;
     else target = arg;
   }
+  const explicitFmt = ctx.options["screenshot_format"] ? String(ctx.options["screenshot_format"]) : null;
+  const fallbackFmt = String(ctx.env["AGENT_BROWSER_SCREENSHOT_FORMAT"] || "png");
+  const marks = Boolean(options["marks"]);
+  if (explicitFmt !== null && (annotate || marks)) {
+    const requested = screenshotFormat(explicitFmt, fallbackFmt, null);
+    if (annotate && requested !== "png") throw new BrowseError(`--annotate draws on a PNG; drop --screenshot-format ${requested}`);
+    if (marks && requested !== "png") throw new BrowseError(`--marks draws on a PNG; drop --screenshot-format ${requested}`);
+  }
+  const fmt = screenshotFormat(explicitFmt, fallbackFmt, target);
   if (annotate && fmt !== "png") throw new BrowseError(`--annotate draws on a PNG; drop --screenshot-format ${fmt}`);
   const scale = parseScale(options["scale"]);
   const region = parseRegion(options["region"]);
-  const marks = Boolean(options["marks"]);
   if (marks && fmt !== "png") throw new BrowseError(`--marks draws on a PNG; drop --screenshot-format ${fmt}`);
   if (marks && annotate) throw new Usage("--marks already draws each ref's badge, so give --marks or --annotate, not both");
   if (region !== null && (full || selector !== null)) throw new Usage("--region crops the viewport, so it doesn't go with --full or a selector");

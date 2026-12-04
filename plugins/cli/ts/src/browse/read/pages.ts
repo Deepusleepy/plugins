@@ -5,19 +5,18 @@ import { pyIntArg } from "../pyerror.ts";
 import { urljoin, urlsplit } from "../../pylib/urllib.ts";
 import { codePoints } from "../../pystr.ts";
 import { redact } from "../../redact.ts";
-import { checkCancelled, currentSignal, shield, sleep, withSignal } from "../cdp/cancel.ts";
+import { checkCancelled, currentSignal, sleep, untilCancelled, withSignal } from "../cdp/cancel.ts";
 import { BrowseError, CdpError, CdpTimeout, ConnectionLost, Gated, OutcomeUnknown, Usage } from "../daemon-errors.ts";
 import { capNotice, OUTPUT_CAP, Result, spill } from "../daemon/render.ts";
 import { HTTPS_ONLY_NOTE, NavigationRefused, siteSilent, startNavigation, waitForLoad } from "../commands/core.ts";
 import type { Ctx } from "../commands/ctx.ts";
 import { normalizeUrl } from "../commands/parse.ts";
-import { LEAN_BLOCKED_PATTERNS } from "../commands/setup.ts";
 import { READPAGES_EXTRACT, READPAGES_LINKS } from "../js/index.ts";
 import { add, count, flag } from "../metrics.ts";
 import { controlSocket, socketProblem } from "../state/apptabs.ts";
 import { Page, quiet } from "../state/page.ts";
 import { record } from "../state/records.ts";
-import { type Listener, REATTACH_TRIES } from "../state/state.ts";
+import { REATTACH_TRIES } from "../state/state.ts";
 import * as temptabs from "../state/temptabs.ts";
 import { monotonic } from "../state/wait.ts";
 import { FLAGS as URL_FLAGS, postProcess } from "./readurl.ts";
@@ -97,6 +96,52 @@ export function relative(url: string): boolean {
 
 export function fetchOnly(options: Options): boolean {
   return Boolean(options["http"] || HTTP_ONLY.some((name) => options[name]));
+}
+
+export function refuseAutoConflicts(options: Options): void {
+  if (!options["auto"] || !fetchOnly(options)) return;
+  const given = ["http", ...HTTP_ONLY].filter((name) => options[name]).map((name) => `--${name.replaceAll("_", "-")}`);
+  throw new Usage(`--auto picks HTTP or the browser for each page, so it can't go with ${given.join(", ")}; drop one of them`);
+}
+
+const URL_LIKE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]*/giu;
+const AUTHORITY_END = /[/?#\\]/u;
+
+function urlWithoutUserinfo(raw: string): string {
+  const scheme = raw.indexOf("://") + 3;
+  const rest = raw.slice(scheme);
+  const end = rest.search(AUTHORITY_END);
+  const authority = end < 0 ? rest : rest.slice(0, end);
+  const at = authority.lastIndexOf("@");
+  if (at < 0) return raw;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      if (!parsed.href.includes("@")) return parsed.href;
+    }
+  } catch {}
+  return raw.slice(0, scheme) + rest.slice(at + 1);
+}
+
+export function withoutUserinfo(text: string): string {
+  return text.replace(URL_LIKE, urlWithoutUserinfo);
+}
+
+export function scrubUserinfo<T>(value: T): T {
+  if (typeof value === "string") return withoutUserinfo(value) as T;
+  if (Array.isArray(value)) return value.map((item: unknown) => scrubUserinfo(item)) as T;
+  if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, scrubUserinfo(item)])) as T;
+  return value;
+}
+
+function scrubbed(record: PageRecord): PageRecord {
+  for (const key of ["url", "finalUrl", "error", "note"]) {
+    const value = record[key];
+    if (typeof value === "string") record[key] = withoutUserinfo(value);
+  }
+  return record;
 }
 
 export function singleFetch(options: Options, positional: readonly string[]): boolean {
@@ -470,42 +515,16 @@ async function armReaderLean(state: Ctx["state"], page: Page, deadline?: number)
   const callTimeout = Math.min(READER_LEAN_TIMEOUT, remaining);
   leanAttemptedSession.set(page, session);
   const sock = controlSocket(state);
-  if (sock !== null && socketProblem(sock) === null && !leanReaderUnsupported.has(browser)) {
-    try {
-      const reply = await page.send("Ardia.setLeanMode", { enabled: true }, { timeout: callTimeout, markBusy: false });
-      if (reply["enabled"] === false) return false;
-      flag("read_lean_mode", true);
-      return true;
-    } catch (error) {
-      if (error instanceof CdpError && error.cdpCode === -32601) {
-        leanReaderUnsupported.add(browser);
-      } else if (error instanceof CdpError || error instanceof Gated || error instanceof CdpTimeout) {
-        return false;
-      } else {
-        throw error;
-      }
-    }
-  }
-  const fallbackRemaining = deadline === undefined ? READER_LEAN_TIMEOUT : deadline - monotonic();
-  if (fallbackRemaining <= 0) return false;
-  const fallbackTimeout = Math.min(READER_LEAN_TIMEOUT, fallbackRemaining);
+  if (sock === null || socketProblem(sock) !== null || leanReaderUnsupported.has(browser)) return false;
   try {
-    if (!page.networkOn) {
-      await page.send("Network.enable", null, { timeout: fallbackTimeout, markBusy: false });
-      page.networkOn = true;
-    }
-    const afterEnable = deadline === undefined ? READER_LEAN_TIMEOUT : deadline - monotonic();
-    if (afterEnable <= 0) return false;
-    await page.send(
-      "Network.setBlockedURLs",
-      { urlPatterns: LEAN_BLOCKED_PATTERNS.map((item) => ({ ...item })) },
-      { timeout: Math.min(READER_LEAN_TIMEOUT, afterEnable), markBusy: false },
-    );
+    const reply = await page.send("Ardia.setLeanMode", { enabled: true }, { timeout: callTimeout, markBusy: false });
+    if (reply["enabled"] === false) return false;
     flag("read_lean_mode", true);
     return true;
   } catch (error) {
-    if (error instanceof CdpError || error instanceof Gated || error instanceof CdpTimeout) return false;
-    throw error;
+    if (error instanceof CdpError && error.cdpCode === -32601) leanReaderUnsupported.add(browser);
+    else if (!(error instanceof CdpError || error instanceof Gated || error instanceof CdpTimeout)) throw error;
+    return false;
   }
 }
 
@@ -550,7 +569,7 @@ function moved(page: Page, got: Record<string, unknown>): boolean {
   return Boolean(got["url"] && page.url && got["url"] !== page.url);
 }
 
-export async function goto(page: Page, url: string, timeout: number, keepPartial = false, lean = false): Promise<string | null> {
+export async function goto(page: Page, url: string, timeout: number, keepPartial = false, lean = false, hardDeadline: number | null = null): Promise<string | null> {
   const deadline = monotonic() + timeout;
   await page.state.reattach(page, url);
   if (lean) await armReaderLean(page.state, page, deadline);
@@ -559,11 +578,13 @@ export async function goto(page: Page, url: string, timeout: number, keepPartial
   const oldLoaders = new Set([...page.frames.values()].map((frame) => frame.loader).filter((loader): loader is string => Boolean(loader)));
   page.network.fetchesBusyUntil = 0;
   let result: Record<string, unknown>;
-  const beforeNavigate = lean
-    ? async () => {
-        await armReaderLean(page.state, page, deadline);
-      }
-    : undefined;
+  const beforeNavigate =
+    lean || hardDeadline !== null
+      ? async () => {
+          if (lean) await armReaderLean(page.state, page, deadline);
+          if (hardDeadline !== null && monotonic() >= hardDeadline) throw new BrowseError(outOfTimeText(url), null, "timeout");
+        }
+      : undefined;
   try {
     result = await startNavigation(page, url, Math.max(0.05, deadline - monotonic()), beforeNavigate);
   } catch (error) {
@@ -652,109 +673,36 @@ async function extractAfterDetach(page: Page, url: string, selector: string | nu
   }
 }
 
-export async function readIn(page: Page, url: string, selector: string | null, timeout: number, options: Options, guard: HopGuard | null = null): Promise<PageRecord> {
-  const readDeadline = monotonic() + timeout;
+function outOfTimeText(url: string): string {
+  return `Couldn't read ${url}: its timeout ran out before the browser could load it`;
+}
+
+function outOfTime(url: string): PageRecord {
+  return { url, source: "browser", error: outOfTimeText(url) };
+}
+
+export async function readIn(page: Page, url: string, selector: string | null, timeout: number, options: Options, deadline: number | null = null): Promise<PageRecord> {
+  if (deadline !== null && monotonic() >= deadline) return outOfTime(url);
+  const readDeadline = deadline ?? monotonic() + timeout;
   const lean = Boolean(options["lean"]);
+  const left = () => Math.max(0.05, readDeadline - monotonic());
   const out: PageRecord = { url, source: "browser" };
-  if (guard !== null && (await guard.check(url)) === null) {
-    out["error"] = new UnsafeAddress(url).text;
-    TERMINAL_HTTP_ERRORS.add(out);
-    return out;
-  }
-  let partial: string | null = null;
-  let got: Record<string, unknown> = {};
-  let blockedUrl: string | null = null;
-  let guardListener: Listener | null = null;
-  let fetchArmed = false;
+  let partial: string | null;
+  let got: Record<string, unknown>;
   try {
     if (lean) await armReaderLean(page.state, page, readDeadline);
-    if (guard !== null) {
-      await page.state.reattach(page, url);
-      if (lean) await armReaderLean(page.state, page, readDeadline);
-      page.fetchGuarded = true;
-      guardListener = (eventPage, method, params) => {
-        if (eventPage !== page) return;
-        if (method === "Fetch.requestPaused") {
-          const request = record(params["request"]);
-          const reqUrl = String(request["url"] ?? "");
-          const requestId = params["requestId"];
-          void shield(async () => {
-            let pinned: { url: string; address: string } | null = null;
-            try {
-              pinned = await guard.check(reqUrl);
-            } catch {
-              pinned = null;
-            }
-            if (pinned === null) {
-              blockedUrl ??= reqUrl || url;
-              await page.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => ({}));
-              return;
-            }
-            await page.send("Fetch.continueRequest", { requestId }).catch(() => ({}));
-          }).catch(() => {});
-        } else if (method === "Network.responseReceived" && params["type"] === "Document") {
-          const response = record(params["response"]);
-          const remoteIp = typeof response["remoteIPAddress"] === "string" ? response["remoteIPAddress"] : "";
-          const respUrl = typeof response["url"] === "string" ? response["url"] : "";
-          if (remoteIp && respUrl && guard.allowsAddress && !guard.allowsAddress(respUrl, remoteIp)) {
-            blockedUrl ??= respUrl;
-          }
-        }
-      };
-      page.state.listeners.push(guardListener);
-      try {
-        await page.send("Fetch.enable", { patterns: [{ resourceType: "Document", requestStage: "Request" }] });
-        fetchArmed = true;
-      } catch (error) {
-        if (error instanceof BrowseError && !(error instanceof ConnectionLost)) {
-          out["error"] = new UnsafeAddress(url).text;
-          TERMINAL_HTTP_ERRORS.add(out);
-          return out;
-        }
-        throw error;
-      }
-    }
-    partial = await goto(page, url, lean ? Math.max(0.05, readDeadline - monotonic()) : timeout, true, lean);
-    if (guard !== null) {
-      if (blockedUrl !== null) {
-        out["error"] = new UnsafeAddress(blockedUrl).text;
-        TERMINAL_HTTP_ERRORS.add(out);
-        return out;
-      }
-      const landed = page.url || url;
-      if ((await guard.check(landed)) === null) {
-        out["error"] = new UnsafeAddress(landed).text;
-        TERMINAL_HTTP_ERRORS.add(out);
-        return out;
-      }
-    }
+    if (deadline !== null && monotonic() >= deadline) return outOfTime(url);
+    partial = await goto(page, url, lean || deadline !== null ? left() : timeout, true, lean, deadline);
     if (await pageIsPdf(page)) {
       Object.assign(out, { finalUrl: page.url, title: page.url.slice(page.url.lastIndexOf("/") + 1), source: "pdf", text: postProcess(await pageText(page), options) });
       if (selector) out["note"] = `${url} is a PDF, so -s ${selector} doesn't apply; this is the whole document's text`;
       return out;
     }
-    got = await extractAfterDetach(page, url, selector, timeout, Boolean(options["nav"]), lean, readDeadline);
-    if (guard !== null && blockedUrl !== null) {
-      out["error"] = new UnsafeAddress(blockedUrl).text;
-      TERMINAL_HTTP_ERRORS.add(out);
-      return out;
-    }
+    got = await extractAfterDetach(page, url, selector, deadline !== null ? left() : timeout, Boolean(options["nav"]), lean, readDeadline);
   } catch (error) {
-    if (guard !== null && blockedUrl !== null && quiet(error)) {
-      out["error"] = new UnsafeAddress(blockedUrl).text;
-      TERMINAL_HTTP_ERRORS.add(out);
-      return out;
-    }
     if (!quiet(error) || (error instanceof OutcomeUnknown && page.state.targetInfos.has(page.targetId))) throw error;
     out["error"] = (error as BrowseError).text;
     return out;
-  } finally {
-    if (guardListener !== null) {
-      const idx = page.state.listeners.indexOf(guardListener);
-      if (idx >= 0) page.state.listeners.splice(idx, 1);
-    }
-    if (guard !== null) page.fetchGuarded = false;
-    if (fetchArmed) await shield(() => page.send("Fetch.disable").catch(() => ({})));
   }
   Object.assign(out, { finalUrl: got["url"] || page.url, title: got["title"] || "", status: got["status"] ?? null, readAt: readAt(), text: postProcess(String(got["text"] || ""), options) });
   noteNav(got);
@@ -807,7 +755,7 @@ export async function readTabs(
   selector: string | null,
   timeout: number,
   options: Options,
-  guards: readonly (HopGuard | null)[] | null = null,
+  deadlines: readonly number[] | null = null,
 ): Promise<PageRecord[]> {
   const state = ctx.state;
   await state.connect();
@@ -823,13 +771,17 @@ export async function readTabs(
         let page: Page | null = null;
         for (let item = take(); item !== undefined; item = take()) {
           const [index, url] = item;
-          const guard = guards?.[index] ?? null;
+          const shared = deadlines?.[index] ?? null;
           for (let attempt = 0; attempt < READER_TRIES; attempt += 1) {
-            const pageDeadline = monotonic() + timeout;
+            const pageDeadline = shared ?? monotonic() + timeout;
+            if (shared !== null && monotonic() >= shared) {
+              records[index] = outOfTime(url);
+              break;
+            }
             if (page === null || page.sessionId === null) page = await openReader(ctx, opened, lean, pageDeadline);
             const sent = page.navigationsSent;
-            const remaining = lean ? Math.max(0.05, pageDeadline - monotonic()) : timeout;
-            records[index] = await readers.readIn(page, url, selector, remaining, options, guard);
+            const remaining = lean || shared !== null ? Math.max(0.05, pageDeadline - monotonic()) : timeout;
+            records[index] = await readers.readIn(page, url, selector, remaining, options, shared);
             if (page.sessionId !== null || !("error" in (records[index] as PageRecord)) || page.navigationsSent !== sent || attempt + 1 === READER_TRIES) break;
             add("read_tabs_reopened");
           }
@@ -925,126 +877,141 @@ export function needsBrowserShell(record: PageRecord, requestedUrl = ""): boolea
   return false;
 }
 
+type AutoPage = { index: number; url: string; origin: string; guard: HopGuard | null; browser: boolean; started: number };
+
+const HASH_ROUTE = /^#!|^#\//u;
+
+export function hashRouted(url: string): boolean {
+  const at = url.indexOf("#");
+  return at >= 0 && HASH_ROUTE.test(url.slice(at));
+}
+
+export const LINKED_PAGE_FALLBACK =
+  "it needs the browser, but --auto reads pages found through --links only over HTTP, because the browser can't be held to the address HTTP checked; read it without --auto";
+
+async function pointsSafely(guard: HopGuard, url: string, seconds: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<"expired">((resolve) => {
+    timer = setTimeout(() => resolve("expired"), Math.max(1, seconds * 1000));
+  });
+  try {
+    const got = await untilCancelled(Promise.race([guard.check(url), expired]));
+    if (got === "expired") throw new BrowseError(`Couldn't check where ${url} points: timed out`);
+    return got !== null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function readAuto(
   ctx: Ctx,
   urls: readonly string[],
   selector: string | null,
   timeout: number,
   options: Options,
-  discoveredFrom: ReadonlyMap<string, string> | string | null = null,
+  discoveredFrom: ReadonlyMap<string, string> | null = null,
 ): Promise<PageRecord[]> {
-  const guardsByOrigin = new Map<string, HopGuard>();
-  const guardFor = (url: string): HopGuard | null => {
-    const source = typeof discoveredFrom === "string" ? discoveredFrom : discoveredFrom?.get(url) ?? null;
-    if (!source) return null;
-    const key = originOfUrl(source) || source;
-    let guard = guardsByOrigin.get(key);
-    if (guard === undefined) {
-      guard = hopGuard(source);
-      guardsByOrigin.set(key, guard);
-    }
-    return guard;
-  };
+  const guards = new Map<string, HopGuard>();
   const records: PageRecord[] = new Array(urls.length);
-  const allowed: { index: number; url: string; origin: string; guard: HopGuard | null }[] = [];
+  const fallback: { page: AutoPage; httpTextLen: number | null; http: PageRecord | null }[] = [];
+  let httpHits = 0;
+  const httpOptions: Options = { ...options, http: true, speculative: true };
+  const visit = async (index: number, url: string): Promise<void> => {
+    const started = monotonic();
+    const left = () => timeout - (monotonic() - started);
+    const origin = originOfUrl(url);
+    const source = discoveredFrom?.get(url) ?? null;
+    let guard: HopGuard | null = null;
+    if (source !== null) {
+      const key = originOfUrl(source) || source;
+      guard = guards.get(key) ?? hopGuard(source);
+      guards.set(key, guard);
+      try {
+        if (!(await pointsSafely(guard, url, left()))) {
+          records[index] = { url, error: new UnsafeAddress(url).text };
+          return;
+        }
+      } catch (error) {
+        if (!quiet(error)) throw error;
+        records[index] = { url, error: (error as BrowseError).text };
+        return;
+      }
+    }
+    const page: AutoPage = { index, url, origin, guard, browser: source === null, started };
+    if (!page.browser && selector !== null) {
+      records[index] = { url, source: "http", error: `-s ${selector} can't be applied over HTTP, and ${LINKED_PAGE_FALLBACK}` };
+      return;
+    }
+    if (!page.browser && hashRouted(url)) {
+      records[index] = { url, source: "http", error: `${url} is a hash route that only the page's own scripts can show, so HTTP would return the site's base page instead, and ${LINKED_PAGE_FALLBACK}` };
+      return;
+    }
+    if (page.browser && (selector !== null || !origin || hashRouted(url) || ctx.state.isSpaOrigin(origin))) {
+      fallback.push({ page, httpTextLen: null, http: null });
+      return;
+    }
+    const got = await readers.readHttpOne(url, { ...httpOptions, timeout: Math.max(1, Math.floor(left() * 1000)) }, guard);
+    if (TERMINAL_HTTP_ERRORS.has(got)) {
+      records[index] = got;
+      return;
+    }
+    if (!needsBrowserShell(got, url)) {
+      delete got["spaHint"];
+      records[index] = got;
+      httpHits += 1;
+      return;
+    }
+    const spaEvidence = hasPositiveSpaEvidence(got);
+    delete got["spaHint"];
+    if (!page.browser) {
+      records[index] = got["error"] ? { ...got, error: `${got["error"]}; ${LINKED_PAGE_FALLBACK}` } : { ...got, note: [got["note"], LINKED_PAGE_FALLBACK].filter(Boolean).join("; ") };
+      return;
+    }
+    if (spaEvidence) ctx.state.rememberSpaOrigin(origin);
+    fallback.push({ page, httpTextLen: got["error"] || got["note"] ? null : String(got["text"] ?? "").trim().length, http: got });
+  };
   await inLanes(
     urls.map((url, index) => [index, url] as const),
     HTTP_WORKERS,
     async (take) => {
-      for (let entry = take(); entry !== undefined; entry = take()) {
-        const [index, url] = entry;
-        const guard = guardFor(url);
-        if (guard !== null) {
-          const pinned = await guard.check(url);
-          if (pinned === null) {
-            const refused: PageRecord = { url, error: new UnsafeAddress(url).text };
-            TERMINAL_HTTP_ERRORS.add(refused);
-            records[index] = refused;
-            continue;
-          }
-        }
-        allowed.push({ index, url, origin: originOfUrl(url), guard });
-      }
+      for (let entry = take(); entry !== undefined; entry = take()) await visit(entry[0], entry[1]);
     },
   );
-  allowed.sort((a, b) => a.index - b.index);
-  if (selector !== null) {
-    if (allowed.length > 0) {
-      const tabRecords = await readTabs(
-        ctx,
-        allowed.map((item) => item.url),
-        selector,
-        timeout,
-        options,
-        allowed.map((item) => item.guard),
-      );
-      for (let i = 0; i < allowed.length; i += 1) records[allowed[i]!.index] = tabRecords[i] as PageRecord;
-      count("read_auto_browser", allowed.length);
-    }
-    return records;
-  }
-  const httpCandidates: { index: number; url: string; origin: string; guard: HopGuard | null }[] = [];
-  const browserFallback: { index: number; url: string; origin: string; guard: HopGuard | null; httpTextLen: number | null }[] = [];
-  for (const item of allowed) {
-    if (!item.origin || ctx.state.isSpaOrigin(item.origin)) browserFallback.push({ index: item.index, url: item.url, origin: item.origin, guard: item.guard, httpTextLen: null });
-    else httpCandidates.push(item);
-  }
-  let httpHits = 0;
-  if (httpCandidates.length > 0) {
-    const httpOptions: Options = { ...options, http: true, speculative: true };
-    const httpRecords: PageRecord[] = new Array(httpCandidates.length);
-    await inLanes(
-      httpCandidates.map((item, idx) => [idx, item] as const),
-      HTTP_WORKERS,
-      async (take) => {
-        for (let entry = take(); entry !== undefined; entry = take()) {
-          httpRecords[entry[0]] = await readers.readHttpOne(entry[1].url, httpOptions, entry[1].guard);
-        }
-      },
-    );
-    for (let i = 0; i < httpCandidates.length; i += 1) {
-      const candidate = httpCandidates[i]!;
-      const got = httpRecords[i] as PageRecord;
-      if (TERMINAL_HTTP_ERRORS.has(got)) {
-        records[candidate.index] = got;
-      } else if (needsBrowserShell(got, candidate.url)) {
-        if (hasPositiveSpaEvidence(got)) ctx.state.rememberSpaOrigin(candidate.origin);
-        const httpTextLen = got["error"] || got["note"] ? null : String(got["text"] ?? "").trim().length;
-        browserFallback.push({ index: candidate.index, url: candidate.url, origin: candidate.origin, guard: candidate.guard, httpTextLen });
-      } else {
-        delete got["spaHint"];
-        records[candidate.index] = got;
-        httpHits += 1;
-      }
-    }
-  }
-  if (browserFallback.length > 0) {
-    const tabRecords = await readTabs(
+  if (httpHits > 0) count("read_auto_http", httpHits);
+  if (fallback.length === 0) return records;
+  fallback.sort((a, b) => a.page.index - b.page.index);
+  let tabRecords: PageRecord[];
+  try {
+    tabRecords = await readTabs(
       ctx,
-      browserFallback.map((item) => item.url),
+      fallback.map((item) => item.page.url),
       selector,
       timeout,
       options,
-      browserFallback.map((item) => item.guard),
+      fallback.map((item) => item.page.started + timeout),
     );
-    for (let i = 0; i < browserFallback.length; i += 1) {
-      const item = browserFallback[i]!;
-      const tabRecord = tabRecords[i] as PageRecord;
-      records[item.index] = tabRecord;
-      if (item.httpTextLen !== null && item.origin && !tabRecord["error"]) {
-        const tabTextLen = String(tabRecord["text"] ?? "").trim().length;
-        if (tabTextLen >= 400 && tabTextLen >= item.httpTextLen * 3) ctx.state.rememberSpaOrigin(item.origin);
-      }
-    }
+  } catch (error) {
+    if (!(error instanceof BrowseError) || fallback.length === urls.length) throw error;
+    for (const item of fallback) records[item.page.index] = { url: item.page.url, source: "browser", error: `browser fallback failed: ${error.text}` };
+    return records;
   }
-  if (httpHits > 0) count("read_auto_http", httpHits);
-  if (browserFallback.length > 0) count("read_auto_browser", browserFallback.length);
+  count("read_auto_browser", fallback.length);
+  fallback.forEach((item, at) => {
+    const tabRecord = tabRecords[at] as PageRecord;
+    records[item.page.index] = tabRecord;
+    if (item.httpTextLen !== null && item.page.origin && !tabRecord["error"]) {
+      const tabTextLen = String(tabRecord["text"] ?? "").trim().length;
+      if (tabTextLen >= 400 && tabTextLen >= item.httpTextLen * 3) ctx.state.rememberSpaOrigin(item.page.origin);
+    }
+  });
   return records;
 }
 
-export function resultFor(records: PageRecord[], options: Options, globalOptions: Options, extra = "", dataExtra: Record<string, unknown> = {}): Result {
+export function resultFor(records: PageRecord[], options: Options, globalOptions: Options, given = "", dataExtra: Record<string, unknown> = {}): Result {
+  records.forEach(scrubbed);
+  const extra = withoutUserinfo(given);
   const text = render(records, globalOptions, extra);
-  const result = new Result({ pages: records, ...dataExtra }, text, true);
+  const result = new Result({ pages: records, ...scrubUserinfo(dataExtra) }, text, true);
   if (text !== render(records, { ...globalOptions, full: true }, extra)) {
     const notice = capNotice(text);
     if (notice) {
@@ -1066,6 +1033,7 @@ export function limitNote(found: number, limit: number, flagName: string): strin
 }
 
 export async function readLocal(options: Options, positional: string[], stdin: string | null, globalOptions: Options): Promise<Result> {
+  refuseAutoConflicts(options);
   const urls = wantedUrls(options, positional, stdin);
   if (urls.length === 0) throw new Usage("Usage: ardia browse read <url>... [--stdin] [--links <pattern>] [-s <selector>] [--http]");
   const limit = pagesLimit(options, urls.length);
@@ -1088,6 +1056,7 @@ export function runsLocally(options: Options, positional: readonly string[]): bo
 export const MAX_STDIN = 1024 * 1024;
 
 export async function run(ctx: Ctx, options: Options, positional: string[]): Promise<Result> {
+  refuseAutoConflicts(options);
   let limit = parseLimit(options["limit"]);
   const timeout = pageTimeout(options);
   const selector = (options["selector"] as string | undefined) ?? null;
@@ -1113,20 +1082,21 @@ export async function run(ctx: Ctx, options: Options, positional: string[]): Pro
     if (!listed) {
       for (const link of picked) linkOrigins.set(link, source);
     }
-    const failed = failures.map((failure) => `[couldn't list the links on ${failure.url}: ${failure.error}]`).join("\n");
+    const shownFailures = scrubUserinfo(failures);
+    const failed = shownFailures.map((failure) => `[couldn't list the links on ${failure.url}: ${failure.error}]`).join("\n");
     if (picked.length === 0) {
       if (failures.length === urls.length && failures.length > 0) throw new BrowseError(failed.replaceAll(/^\[|\]$/gmu, ""), { failed: failures.length }, "navigation_failed");
-      throw new BrowseError([noLinksMessage(pattern, source, links), failed].filter((part) => part).join("\n"), { links: links.length }, "no_links");
+      throw new BrowseError(withoutUserinfo([noLinksMessage(pattern, source, links), failed].filter((part) => part).join("\n")), { links: links.length }, "no_links");
     }
-    dataExtra = { listing: source, matched: picked.length, ...(failures.length ? { failedListings: failures } : {}) };
+    dataExtra = { listing: source, matched: picked.length, ...(failures.length ? { failedListings: shownFailures } : {}) };
     listingNote = failed;
     listingFailed = failures.length > 0;
     if (listed && options["limit"] === undefined) named = 0;
     urls = picked;
     if (options["list"]) {
       const shown = options["limit"] !== undefined || listed ? picked.slice(0, limit) : picked;
-      const text = [shown.join("\n") + (shown.length < picked.length ? `\n${limitNote(picked.length, limit, "--limit")}` : ""), failed].filter((part) => part).join("\n");
-      const listing = new Result({ links: shown, matched: picked.length, listing: source, ...(failures.length ? { failedListings: failures } : {}) }, text, true);
+      const text = withoutUserinfo([shown.join("\n") + (shown.length < picked.length ? `\n${limitNote(picked.length, limit, "--limit")}` : ""), failed].filter((part) => part).join("\n"));
+      const listing = new Result(scrubUserinfo({ links: shown, matched: picked.length, listing: source, ...(failures.length ? { failedListings: failures } : {}) }), text, true);
       listing.failed = failures.length > 0;
       return listing;
     }

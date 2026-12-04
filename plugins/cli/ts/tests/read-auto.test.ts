@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { cmdRead } from "../src/browse/commands/read-page.ts";
-import { BrowseError } from "../src/browse/daemon-errors.ts";
 import { clean as cleanMetrics } from "../src/browse/metrics.ts";
 import { hopGuard } from "../src/browse/read/netguard.ts";
-import { type PageRecord, fetchOneOrPage, hasPositiveSpaEvidence, needsBrowserShell, readAuto, readIn, readers } from "../src/browse/read/pages.ts";
+import { type PageRecord, fetchOneOrPage, hasPositiveSpaEvidence, needsBrowserShell, readAuto, readers } from "../src/browse/read/pages.ts";
 import type { Page } from "../src/browse/state/page.ts";
 import { State } from "../src/browse/state/state.ts";
 import { cleanup, rig } from "./m3/capture-helpers.ts";
@@ -274,14 +273,14 @@ describe("read --auto address guards", () => {
       expect("errorCode" in (one as Record<string, unknown>)).toBe(false);
       expect(needsBrowserShell(one as Record<string, unknown>, "http://127.0.0.1/secret")).toBe(false);
 
-      const out = await readAuto(ctx, ["http://127.0.0.1/secret"], null, 5, {}, "https://public.example/");
+      const out = await readAuto(ctx, ["http://127.0.0.1/secret"], null, 5, {}, new Map([["http://127.0.0.1/secret", "https://public.example/"]]));
       expect(tabReadCalled).toBe(false);
       expect(out.length).toBe(1);
       expect(typeof out[0]?.["error"]).toBe("string");
       expect("errorCode" in (out[0] as Record<string, unknown>)).toBe(false);
 
       ctx.state.rememberSpaOrigin("http://127.0.0.1");
-      const outSpa = await readAuto(ctx, ["http://127.0.0.1/secret"], null, 5, {}, "https://public.example/");
+      const outSpa = await readAuto(ctx, ["http://127.0.0.1/secret"], null, 5, {}, new Map([["http://127.0.0.1/secret", "https://public.example/"]]));
       expect(tabReadCalled).toBe(false);
       expect(outSpa.length).toBe(1);
       expect(typeof outSpa[0]?.["error"]).toBe("string");
@@ -302,90 +301,4 @@ describe("read --auto address guards", () => {
     expect(cleaned.get("read_auto_http")).toBe(4);
     expect(cleaned.get("read_auto_browser")).toBe(2);
   });
-  test("readIn enforces hopGuard on browser redirects, DNS-rebound remote IPs, and fails closed if Fetch.enable is refused", async () => {
-    const publicResolve = async (host: string) => (host === "public.example" ? ["93.184.216.34"] : ["127.0.0.1"]);
-    const guard = hopGuard("https://public.example/", publicResolve);
-
-    const failClosedMethods: string[] = [];
-    const failClosedRig = rig((method) => {
-      failClosedMethods.push(method);
-      if (method === "Fetch.enable") throw new BrowseError("policy_refused", null, "policy_refused");
-      return {};
-    });
-    try {
-      const page = await failClosedRig.ctx.state.page();
-      const got = await readIn(page, "https://public.example/article", null, 5, {}, guard);
-      expect(typeof got["error"]).toBe("string");
-      expect(String(got["error"])).toContain("private, local or link-local");
-      expect(failClosedMethods.includes("Page.navigate")).toBe(false);
-    } finally {
-      cleanup();
-    }
-
-    const failedRequests: Record<string, unknown>[] = [];
-    let redirectPage: Page | null = null;
-    const redirectRig = rig((method, params) => {
-      if (method === "Fetch.enable" || method === "Fetch.disable") return {};
-      if (method === "Fetch.failRequest") {
-        failedRequests.push(params);
-        return {};
-      }
-      if (method === "Fetch.continueRequest") return {};
-      if (method === "Page.navigate" && redirectPage !== null) {
-        for (const listener of [...redirectRig.ctx.state.listeners]) {
-          listener(redirectPage, "Fetch.requestPaused", {
-            requestId: "r-redir",
-            resourceType: "Document",
-            request: { url: "http://127.0.0.1/secret" },
-          });
-        }
-        return { errorText: "net::ERR_BLOCKED_BY_CLIENT" };
-      }
-      return undefined;
-    });
-    try {
-      redirectPage = await redirectRig.ctx.state.page();
-      const got = await readIn(redirectPage, "https://public.example/jump", null, 5, {}, guard);
-      await new Promise((r) => setTimeout(r, 20));
-      expect(failedRequests.length).toBe(1);
-      expect(failedRequests[0]?.["requestId"]).toBe("r-redir");
-      expect(failedRequests[0]?.["errorReason"]).toBe("BlockedByClient");
-      expect(String(got["error"])).toContain("http://127.0.0.1/secret");
-      expect(got["text"]).toBeUndefined();
-    } finally {
-      cleanup();
-    }
-
-    let rebindPage: Page | null = null;
-    const rebindRig = rig((method) => {
-      if (method === "Fetch.enable" || method === "Fetch.disable") return {};
-      if (method === "Page.navigate" && rebindPage !== null) {
-        rebindPage.url = "https://public.example/rebind";
-        rebindPage.lifecycle.set("F1", { loader: "L1", names: new Set(["DOMContentLoaded", "load", "networkIdle"]) });
-        for (const listener of [...rebindRig.ctx.state.listeners]) {
-          listener(rebindPage, "Network.responseReceived", {
-            type: "Document",
-            response: { url: "https://public.example/rebind", remoteIPAddress: "127.0.0.1" },
-          });
-        }
-        return { frameId: "F1", loaderId: "L1" };
-      }
-      if (method === "Page.getFrameTree") {
-        return { frameTree: { frame: { id: "F1", url: "https://public.example/rebind", loaderId: "L1" } } };
-      }
-      if (method === "Runtime.callFunctionOn") {
-        return { result: { value: { href: "https://public.example/rebind", title: "Private", text: "LEAKED", ready: "complete", epoch: 1, len: 10, nodes: 5 } } };
-      }
-      return undefined;
-    });
-    try {
-      rebindPage = await rebindRig.ctx.state.page();
-      const got = await readIn(rebindPage, "https://public.example/rebind", null, 0.5, {}, guard);
-      expect(String(got["error"])).toContain("private, local or link-local");
-      expect(got["text"]).toBeUndefined();
-    } finally {
-      cleanup();
-    }
-  });
-
 });

@@ -62,7 +62,7 @@ describe("opt-in lean reader tabs", () => {
     expect(cleanTelemetryMetrics(sample).get("read_lean_mode")).toBe(true);
   });
 
-  test("default read without --lean sends zero lean or block calls; --lean uses Ardia.setLeanMode, falls back to Network.setBlockedURLs on -32601 or plain CDP, and keeps Gated target-local", async () => {
+  test("default read without --lean sends zero lean or block calls; --lean uses Ardia.setLeanMode, never blocks URLs by name on -32601 or plain CDP, and keeps Gated target-local", async () => {
     const temp = await makeTempSocket();
     try {
       let leanCalls = 0;
@@ -113,10 +113,10 @@ describe("opt-in lean reader tabs", () => {
       };
       await openReader(ctx, opened, true);
       expect(leanCalls).toBe(4);
-      expect(blockedCalls).toBe(1);
+      expect(blockedCalls).toBe(0);
       await openReader(ctx, opened, true);
       expect(leanCalls).toBe(4);
-      expect(blockedCalls).toBe(2);
+      expect(blockedCalls).toBe(0);
 
       let freshCalls = 0;
       const fresh = rig((method) => {
@@ -142,7 +142,7 @@ describe("opt-in lean reader tabs", () => {
       });
       await openReader(plain.ctx, [], true);
       expect(plain.browser.sent.some((entry) => entry.method === "Ardia.setLeanMode")).toBe(false);
-      expect(plainBlocked).toBe(1);
+      expect(plainBlocked).toBe(0);
     } finally {
       await temp.close();
     }
