@@ -243,10 +243,17 @@ macOnly("Info.plist reads in XML and binary form", () => {
   }
 });
 
-test.skipIf(Boolean(process.platform === "darwin"))("off macOS computer refresh does nothing and setup says it needs macOS", async () => {
+test("on an unsupported platform computer refresh does nothing and setup names the supported ones", async () => {
   const box = sandbox();
-  assert.equal(await run(box, ["refresh"]), 0);
-  assert.ok(!fs.existsSync(cuaHome()));
-  assert.equal(await run(box, ["setup"]), 1);
-  assert.deepEqual(box.err, ["ardia computer: computer use through cua-driver needs macOS here\n"]);
+  const platform = tools.platform;
+  tools.platform = "linux-arm64";
+  try {
+    assert.equal(await run(box, ["refresh"]), 0);
+    assert.ok(!fs.existsSync(cuaHome()));
+    assert.equal(await run(box, ["setup"]), 1);
+    assert.deepEqual(box.err, ["ardia computer: computer use through cua-driver needs macOS or Linux on x86_64 here\n"]);
+    assert.equal(box.io.errorCode, "unsupported_platform");
+  } finally {
+    tools.platform = platform;
+  }
 });
